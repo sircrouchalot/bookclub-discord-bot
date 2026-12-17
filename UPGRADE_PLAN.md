@@ -166,6 +166,17 @@ Do this before touching any logic.
 | 0.5 | Add ESLint (flat config) with `no-undef`, `no-cond-assign`, `no-implicit-globals`, `no-restricted-syntax: ForInStatement`, `prefer-const`, plus a floating-promise rule. Run it, **don't fix yet**, and save the report. It should mechanically surface B1, B3, B6 and B8. | `eslint.config.js` (new), `package.json` (`devDependencies`, `"lint"` script) | Report attached to the Phase 1 PR. |
 | 0.6 | Add `'use strict';` to the top of every `.js` file under `src/`, or wait for 0.5 lint to pass first. Strict mode turns the B8 implicit globals into immediate `ReferenceError`s, so do it **together with** 1.4, not before. | all `src/**/*.js` | — |
 
+#### Phase 0 status (2026-12-17, branch `claude/phase-0-safety-net`)
+
+| # | Status | Notes |
+|---|---|---|
+| 0.1 | **Open: maintainer** | Needs access to the production database host. |
+| 0.2 | **Open: maintainer** | Needs access to the production host. |
+| 0.3 | Done | `package-lock.json` generated on Node 24.24.0 / npm 11 and committed. It resolves within the existing `^` ranges (e.g. `discord.js` 14.28.1, `mysql2` 3.27.0, `sequelize` 6.37.8, `undici` 5.29.0), so a host still on 2023 installs gets the `mysql2` RCE fixes by running `npm ci`. The lockfile also pins `erlpack` to commit `2a4c0e8` (partly mitigating S9). Verified: a clean `npm ci` works without GitHub SSH keys, and `discord.js`, `sequelize` and `mysql2` load on Node 24. `npm audit` is unchanged from Appendix A's latest-in-range result; Phase 1.1 clears it. |
+| 0.4 | Done, with a deviation | Scripts keep `dotenv` + `NODE_ENV` (no change to how env files load); `--env-file` moves to Phase 2.3. Existing script names are kept and fixed: `start:prod` now runs `node` (before, it failed with `Permission denied`). `npm start` is added as an alias. `nodemon`, which was never declared, is replaced by `node --watch`. `"private": true`, `"engines": {"node": ">=24"}` and `.nvmrc` are added. With npm 11, install scripts for the 5 native packages are **not run** unless approved (`npm install-scripts`). The bot doesn't load any of them, which is more reason to remove them in 1.1. |
+| 0.5 | Done | `eslint.config.js` + `jsconfig.json` (for type-aware rules); `npm run lint`. `no-implicit-globals` was dropped because it doesn't apply to CommonJS modules; `no-undef` catches those assignments instead. **Baseline: 110 problems (65 errors, 45 warnings)**: `prefer-const` 45, `no-undef` 20, `no-unused-vars` 17, `no-restricted-syntax` (for…in) 16, `no-floating-promises` 5, `no-cond-assign` 2, `no-constant-condition` 2, `no-useless-assignment` 2, `no-empty` 1. It confirms B1 (`src/index.js:365`), B3 (1354, 1358), B8 (121, 160, 316, 634, 662) and part of B6 (399, 411, 1474, plus 1486/1511). **Known gap:** `no-floating-promises` can't see `src/index.js:697`, `src/index.js:1364` or `src/commands/functions/suggest.js:58`, because those objects are union-typed or untyped in plain JS. Add JSDoc parameter types (e.g. `/** @param {import('discord.js').ChatInputCommandInteraction} interaction */`) during Phase 1 so the rule covers them. `npm run lint` exits non-zero until Phase 1. |
+| 0.6 | Deferred to 1.4 | As planned. |
+
 ### Phase 1: Stop the bleeding (security and crashes) · M
 
 | # | Task | Findings | Files |
