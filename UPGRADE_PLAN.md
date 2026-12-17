@@ -1,0 +1,315 @@
+# Bookclub Discord Bot — Modernization & Upgrade Plan
+
+| | |
+|---|---|
+| **Audited commit** | `885bcec` (2023-07-23, "updated to use user ids and displayNames + /rate"), full history (73 commits) |
+| **Audit date** | 2026-12-17 |
+| **Scope** | `package.json`, `.gitignore`, all of `src/` (≈2,380 lines; 1,510 of them in `src/index.js`) |
+| **Constraint** | No code edited. This document is the only change. |
+
+## How this audit was done (and how sure each claim is)
+
+- Every source file was read in full. Line numbers below refer to commit `885bcec`.
+- **Dependency versions** come from the npm registry (queried 2026-12-17).
+- **Vulnerabilities** come from `npm audit` on two lockfiles generated in a scratch directory. `package-lock.json` is gitignored, so the deployed host may be on either:
+  - **"latest-in-range"**: what `npm install` resolves today from the `^` ranges.
+  - **"floor"**: the exact minimum versions named in `package.json`. This approximates a host that last ran `npm install` in mid-2023.
+- **discord.js deprecations** were checked against the published `discord.js@14.28.1` typings and source, and `@discordjs/builders@1.15.0`, not from memory.
+- **Node.js support dates** come from `nodejs/Release/schedule.json`.
+- **Secrets in git history** were checked by scanning every commit; secret values were never printed.
+- Claims marked **(unverified)** are from my own knowledge and were not checked against a primary source in this audit; confirm them before acting.
+
+Severity scale: **Critical** = exploitable or data-corrupting now · **High** = crashes the bot or gives wrong results in normal use · **Medium** = breaks at scale or on edge cases · **Low** = hygiene.
+
+---
+
+## 1. Executive summary
+
+The bot is a typical first discord.js v14 project that grew organically. Almost all the logic lives in one 1,510-line `src/index.js` with 11 separate `InteractionCreate` listeners. The most important findings, in order:
+
+1. **Any server member can crash the bot process.** None of the component/modal listeners catch errors, and several common paths throw. One example: a suggester who has since left the server makes `getDisplayName` dereference `undefined`. On Node ≥ 15, an unhandled rejection from an async event listener ends the process. Admins' `/choosebotm` crashes it every time (`src/index.js:365` references an undeclared variable).
+2. **Known-critical dependency vulnerabilities on any host installed in 2023.** At the floor versions, `mysql2` has RCE and code-injection advisories (fixed in ≥ 3.9.8). `undici` 5.x stays vulnerable even at latest-in-range (fixes need ≥ 6.24). Because the lockfile is gitignored, nobody can tell which versions production runs.
+3. **Shared mutable state across guilds and admins.** `globalVoteResults` (`src/index.js:45`) is one module-level variable. Two admins viewing results at the same time, or a restart between "view" and "Publish", can publish the wrong month or crash.
+4. **Multi-guild data isolation is broken.** Raw SQL in `vote.js`/`chooseBotm.js` is not scoped by guild and hard-codes the schema name. `Botms.date` and `Botms.month_string` are *globally* unique, so only one guild can ever have a March 2024 book of the month.
+5. **Ballot integrity.** Votes are keyed on `user.tag`, which is now just the mutable username (verified in `discord.js` `User#tag`). Ratings have no per-user limit at all: anyone can run `/rate` repeatedly to move the average.
+6. **Hard Discord limits already reached, or close.** Every "pick a month" menu fails once a guild has more than 25 months of history (builders cap select options at 25). If the bot has run since mid-2023, at least `/getsuggestions` has likely hit this.
+7. **Deprecated discord.js APIs** (`ephemeral`, `fetchReply`, `setDMPermission`) are used throughout. They warn today and are slated for removal in v15. v15 is still `dev`-tagged on npm, so there is time.
+8. **10 of 18 declared dependencies are unused or obsolete.** This includes a squat-style `https` npm package, an unpinned GitHub `erlpack` dependency that discord.js v14 no longer uses, and `sqlite3` (native build, carries the critical `tar` advisory chain) although the dialect is MySQL.
+
+**Good news, verified:** the `.env` file committed in `78c464e` was **0 bytes**, and the committed `database_dev.js` held only placeholder SQLite credentials. No token rotation is needed on account of git history.
+
+---
+
+## 2. Findings inventory
+
+IDs are referenced from the phased plan in §3.
+
+### 2.1 Security
+
+| ID | Sev. | Location | Finding |
+|---|---|---|---|
+| S1 | **Critical** | `package.json:26` (`mysql2 ^3.2.0`) | At floor version: GHSA-fpw7-j2hg-69v5 (RCE via `readCodeFor`, <3.9.4), GHSA-4rch-2fh8-94vw (code injection, <3.9.7), GHSA-pmh2-wpjm-fj45 (prototype pollution, <3.9.8), GHSA-mqr2-w7wj-jjgr (cache poisoning). Latest is 3.27.0. Exposure depends on what is installed on the host (unknown, see S3). |
+| S2 | **High** | `package.json:30` (`undici ^5.21.0`), `src/index.js:21,149,168` | Still vulnerable at latest-in-range: GHSA-2mjp-6q6p-2qxm (request smuggling, <6.24), GHSA-g9mf-h72j-4rw9 (decompression resource exhaustion, <6.23), GHSA-vrm6-8vpv-qv8q, GHSA-v9p9-hfj2-hcw8. At the floor version, also cross-origin header leaks (GHSA-wqq4-5wpv-mx2g, GHSA-m4v8-wqvr-p9f7) and GHSA-c76h-2ccp-4975. Node's built-in `fetch` makes this dependency unnecessary. |
+| S3 | **High** | `.gitignore` (line `package-lock.json`) | The lockfile is ignored, so builds are not reproducible and the deployed dependency tree can't be audited. |
+| S4 | **High** | `src/index.js` (all listeners at 398–1481) | Denial of service: any member can crash the process (see B1–B6). No handler-level `try/catch` outside the slash-command dispatcher, no `process.on('unhandledRejection')`. |
+| S5 | **High** | `src/index.js:737,748,758,846,948,1053`, `src/data/models/Votes.js:24` | Votes are keyed on `interaction.user.tag`. In discord.js 14.28, `User#tag` returns the bare `username` for migrated accounts (`src/structures/User.js:327–333`). Usernames are mutable, so a rename lets someone vote again. No DB unique constraint on (guild, month, user), and find-then-create (732–762) can race into duplicates. |
+| S6 | **High** | `src/index.js:1448–1480` | `/rate` has no per-user record: any user can rate unlimited times to move `avg_rating`. The read-modify-write (1462–1471) also races, and `Botms.findOne` filters by `book_uid` only, not `guild_id`. |
+| S7 | **High** | `src/commands/functions/vote.js:13`, `src/commands/functions/chooseBotm.js:14`, `src/data/models/Botms.js:18,23` | Tenant isolation. The raw SQL lists months from **all guilds'** books (leaks other servers' month list) and excludes months that **any** guild has chosen. It hard-codes the `bookclub_database` schema, so it breaks if `DB_NAME` differs (e.g. in the test env). `unique: true` on `Botms.date`/`month_string` is global, not per-guild. |
+| S8 | **Medium** | `src/index.js:45,1127,1223,1246,1252` | `globalVoteResults` is process-wide state shared across guilds and admins. Concurrent use or a restart publishes the wrong month or throws `TypeError`. |
+| S9 | **Medium** | `package.json:18,22,23,27,29,31,32` | Supply-chain surface: `erlpack` is pulled from `github:discord/erlpack` with no commit pin. `https@1.0.0` is a placeholder package on npm, never loaded because Node's core `https` takes precedence, but still installed. `discord-modals` is **marked deprecated on npm** ("Package no longer supported"). The latest-in-range audit also flags: `sqlite3` → `node-gyp`/`tar` (Critical: GHSA-34x7-hfp2-rc4v, GHSA-8qq5-rm4j-mr97 …); `image-size` (DoS: GHSA-5p2g-fcmc-qvqq, GHSA-w3rx-r6r6-pgpr); `uuid` (GHSA-w5hq-g745-h8pq). **None of these packages are `require`d by the code**. |
+| S10 | **Medium** | `src/index.js:28–35` | Requests the privileged intents `MessageContent` and `GuildPresences`, which nothing uses (the bot is interaction-only). `GuildMembers` is used only to warm the member cache for `getDisplayName`. Least privilege says drop all three (see A6). |
+| S11 | **Medium** | `src/index.js:647`, `src/commands/functions/suggest.js:17–46` | Weak input validation. The Goodreads check is `includes("https://")`, which accepts any host and any position. No `setMaxLength` on modal inputs (DB columns are `VARCHAR(255)`). Month accepts `13/2024` → `"undefined, 2024"` and date `2024-13-01` (`src/index.js:120–136,664`). Pages are not checked to be numeric. |
+| S12 | **Medium** | `src/index.js:1188`, client constructor `28–35` | No `allowedMentions` default. User-supplied titles and authors are interpolated into message `content` (e.g. `/getsuggestions`), so a title like `@everyone` is passed through. The impact is limited today because those replies are ephemeral **(unverified whether ephemeral messages ping)**, but it is one refactor away from a mass-ping. Set `allowedMentions: { parse: [] }` on the client and opt in to `@here` only at `src/index.js:1365`. |
+| S13 | **Low** | `src/index.js:166` | Plain-HTTP request to `http://openlibrary.org/api/volumes/brief/…`. Use HTTPS. |
+| S14 | **Low** | `src/index.js:398–422,1203–1381` | Admin-only component handlers (`botmChannelSelect`, `publishResults`) rely only on the command's `setDefaultMemberPermissions(0)`. Defense in depth: re-check `interaction.memberPermissions.has(PermissionFlagsBits.ManageGuild)` inside the handler. Server owners can override command permissions in Integrations settings. |
+| S15 | **Low** | git history (`78c464e`, `57b087b`) | `.env` (empty), `database_dev.js` (placeholder creds) and a dev SQLite file with one test `books` row were committed and later deleted. **No secret is exposed.** A history rewrite is optional and not recommended for a public repo with forks. |
+
+### 2.2 Correctness bugs (crashes or wrong results)
+
+| ID | Sev. | Location | Finding |
+|---|---|---|---|
+| B1 | **High** | `src/index.js:365` | `botmChannel_Id` is not declared in that scope; it is declared only as a `const` inside the button handler at 1205. Running `/choosebotm` throws `ReferenceError` → unhandled rejection → process exit. |
+| B2 | **High** | `src/index.js:345–355` | `getDisplayName` does `guild.members.cache.get(id).nickname`. A member who left, or is just not cached, gives `TypeError`. Called from `/getsuggestions` (1189), `/getbotm` (603), the vote flow (778, 880, 985) and publish (1330, 1345, 1355, 1359). Any member can trigger it. Rows from before `885bcec` may hold usernames rather than IDs **(unverified: depends on whether data was migrated)**. |
+| B3 | **High** | `src/index.js:1354,1358` | `if (i = 1)` / `if (i = 2)` are assignments, so both branches always run. With exactly 2 candidate books, `thirdPlace` is `null` → `TypeError` **after** `Botms.create` (1315) has committed, so the BOTM is saved but never announced. |
+| B4 | **High** | `src/index.js:579–608` | `/getbotm` reads from **`Books`** (`findOne` by date), not `Botms`. It shows an arbitrary *suggestion* for that month, not the chosen book. |
+| B5 | **High** | `src/index.js:1205` | `(await getBotmChannel(...))[0].channel_id` throws when no channel is set, so the friendly error at 1370–1377 is dead code. It also runs for every button press in the bot, not just publish/cancel. |
+| B6 | **High** | `src/index.js:697,1364,411,1474`; `src/commands/functions/suggest.js:58` | Un-awaited promises (`channel.send`, `interaction.update`, `showModal`). A missing *Send Messages* permission in the channel gives an unhandled rejection → crash. |
+| B7 | **High** | `src/commands/functions/getSuggestions.js:7–10` | No `setDMPermission(false)`/contexts. If commands are registered globally, `/getsuggestions` in a DM dereferences `interaction.guild.id` (`null`) → crash. |
+| B8 | **Medium** | `src/index.js:121,160,172,316,634,662` | Implicit globals in sloppy mode: `wMonths`, `entry`, `id`, `title_split`, `imgDescObject`. `entry` and `imgDescObject` are shared across concurrent `/suggest` submissions over `await` boundaries, so one user's embed can show another's description (662 → 684). The inner `for (entry in records)` (172) also reuses the outer loop variable (160). |
+| B9 | **Medium** | `src/commands/*` (all month pickers), `src/commands/functions/setBotmChannel.js:23–37`, `src/index.js:463–466,788–791` | Discord limits (verified in `@discordjs/builders` 1.15.0, `dist/index.js:545,555`): at most **25** select options, labels/values at most **100** chars. Breaks once there are >25 months of history or >25 text channels in a server, or when `${title} by ${author}` is over 100 characters. |
+| B10 | **Medium** | `src/commands/functions/rate.js:27–40`, `src/commands/functions/voteResults.js:27–61` | Empty option lists are sent to Discord, which rejects them (minimum 1 option) **(unverified against Discord docs; builders allow 0)**. The friendly early-return is commented out. |
+| B11 | **Medium** | `src/index.js:1170–1198,1113–1161` | `/getsuggestions` and `/voteresults` build one `content` string with no length cap. Discord's 2,000-character limit is hit at roughly 12–15 books **(unverified exact count)**, giving an API error and, per S4, a crash. |
+| B12 | **Medium** | `src/index.js:709–1163,1116` | No `deferUpdate()` before multi-query work. Discord's 3-second interaction deadline **(unverified: standard Discord rule)** can be missed under DB latency, especially since `/voteresults` first upserts every channel (1116). |
+| B13 | **Medium** | `src/index.js:399` | `setGuildChannels` runs **un-awaited on every interaction of any kind**: N upserts per click, unhandled rejection on failure. The `JSON.parse(JSON.stringify(guild.channels)).guild.channels` trick (311–313) depends on the manager's private serialization. |
+| B14 | **Medium** | `src/index.js:273–275,1259–1266` | Ties are broken by `Array.prototype.sort` order, i.e. by DB row order. There is no documented tie-break rule, and the admin is not told about the tie. |
+| B15 | **Medium** | `src/index.js:146–199` | `getBookDetails` returns `undefined` when `docs` is missing (153–155), so `imgDescObject.image` throws (674). It probes **each** ISBN twice (162–163) and serially. Each ISBN cover URL costs a server-side lookup, and is reportedly rate-limited **(unverified, see §4)**. |
+| B16 | **Low** | `src/index.js:397,405` | The old BOTM channel flag is never cleared (the TODO acknowledges this), so `[0]` at 1205 picks an arbitrary flagged channel. |
+| B17 | **Low** | `src/index.js:1324` | `Botms.submitted_by` stores the **admin who published**, not the suggester. This conflicts with `Books.submitted_by`. |
+| B18 | **Low** | `src/index.js:702` | The error message tells users to run `/manualSuggest`, which doesn't exist. |
+| B19 | **Low** | `package.json:9` | `start:prod` is `env NODE_ENV=prod ./src/index.js`, which is missing `node`, so the script fails. `"main": "index.js"` (line 5) points to a non-existent file. |
+| B20 | **Low** | `src/index.js:424–576` | Obsolete `/choosebotm` flow: `selectBotm` is undefined in the else branch (482–486), `book.length` is checked on a model instance (522), `books[book].month` doesn't exist (447), and an embed is built and never sent (554–565). It is unreachable because of B1. |
+
+### 2.3 Deprecated / outdated APIs (verified against discord.js 14.28.1)
+
+| ID | Location | Current usage | Replacement |
+|---|---|---|---|
+| A1 | 32 call sites across `src/index.js` and every file under `src/commands/` | `ephemeral: true` (`@deprecated Use flags instead`, typings `index.d.ts:7250,7265`) | `flags: MessageFlags.Ephemeral`. **Remove** it entirely from `interaction.update()` calls (`src/index.js:414,479,485,539,804,906,1011`), where it never had any effect. |
+| A2 | `src/index.js:1160,1444` | `fetchReply: true` (`@deprecated … Use withResponse`) | Delete it (the return value is unused). |
+| A3 | 10 command files (`.setDMPermission(false)`) | `@deprecated Use setContexts` (builders `index.d.ts:15637`) | `.setContexts(InteractionContextType.Guild)`; also add it to `getSuggestions.js` (B7). |
+| A4 | `src/index.js:1502` | `client.on("guildCreate", …)` string literal | `Events.GuildCreate`. (`Events.ClientReady` at 1484 already resolves to the new `'clientReady'` name, so no change is needed there.) |
+| A5 | `src/index.js:348–353` | Hand-rolled nickname → username fallback | `GuildMember#displayName` (nickname → global display name → username) after `guild.members.fetch(id)`. Fall back to `<@id>` mention text when the member has left. |
+| A6 | `src/index.js:28–35` | `MessageContent`, `GuildPresences`, `GuildMembers` intents | `[GatewayIntentBits.Guilds]` only. Interactions carry `interaction.member`. Fetching a single member over REST **does not need the privileged intent (unverified; confirm in Discord docs before removing `GuildMembers`)**. |
+| A7 | `src/index.js:80–101,1486,1506` | Commands re-registered (`PUT`) on every `ClientReady` **and** every `guildCreate` | A separate `src/deploy-commands.js` script, run on deploy. Global commands already apply to new guilds. |
+| A8 | `src/commands/functions/setBotmChannel.js` + `src/data/models/Channels.js` + `src/index.js:309–329` | Mirrors every guild channel into MySQL to build a `StringSelectMenu` | `ChannelSelectMenuBuilder().setChannelTypes(ChannelType.GuildText)`, or a slash-command channel option (`addChannelOption`). No mirror table, no 25-channel limit. |
+| A9 | `src/index.js:1494` | `sequelize.sync()` at startup as the schema mechanism; commented `sync({ force: true })` lines (1489–1493) are a data-loss footgun | Versioned migrations (Umzug or `sequelize-cli`). `sync()` without `alter` never changes existing tables, so the fixes to S7 and S5 can't ship without migrations anyway. |
+| A10 | `src/index.js:1` | `dotenv` for env files | Node ≥ 20.6 `--env-file=.env.${env}` (or `process.loadEnvFile`), which drops the dependency. Alternatively upgrade to dotenv 18, but note **dotenv 17+ logs to stdout by default (unverified for 18)**. |
+| A11 | `src/index.js:2` | `EventEmitter.defaultMaxListeners = 15` global mutation | Not needed once there is one `InteractionCreate` listener (§3 Phase 3). |
+
+### 2.4 Dependencies
+
+| Package (spec in `package.json`) | Latest (2026-12-17) | Used by code? | Action |
+|---|---|---|---|
+| `discord.js ^14.8.0` | 14.28.1 (v15 only on `dev` tag) | Yes | Pin `^14.28.1`. Fix A1–A4. Track v15. |
+| `sequelize ^6.30.0` | 6.37.8 | Yes | `^6.37.8`. Floor is affected by GHSA-6457-6jrx-69cr (JSON-column cast SQLi, ≤ 6.37.7). The app has no JSON columns, so it's not exploitable here, but upgrade anyway. Stay on v6; v7 (`@sequelize/core`) is a separate migration and out of scope. |
+| `mysql2 ^3.2.0` | 3.27.0 | Indirectly (Sequelize dialect) | `^3.27.0` (S1). |
+| `undici ^5.21.0` | 8.14.1 | Yes (`request`) | **Remove**; use global `fetch` (S2). |
+| `probe-image-size ^7.2.3` | 7.5.0 | Yes | **Remove**. Use Open Library's `cover_i` + `?default=false` instead of probing image dimensions (§4). If kept, ≥ 7.4 (floor is affected by GHSA-gjj5-9665-rwrc, ≤ 7.3.0). |
+| `dotenv ^16.0.3` | 18.0.10 | Yes | **Remove** (A10). |
+| `bufferutil ^4.0.7` | 4.2.0 | Optional peer of `ws` | Remove (marginal benefit for a small bot) or bump to `^4.2.0`. |
+| `zlib-sync ^0.1.8` | 0.1.10 | Optional, only used if gateway compression is enabled (`@discordjs/ws` 1.2.3 `dist/index.js:573`) | Remove; compression isn't configured. Native build. |
+| `utf-8-validate ^6.0.3` | 6.1.0 | No: `ws` 8.23 uses Node's `buffer.isUtf8` when available (`ws/lib/validation.js:139`) | **Remove**. |
+| `erlpack github:discord/erlpack` | — | No: zero references in discord.js 14.28 / `@discordjs/*` | **Remove** (S9). |
+| `discord-modals ^1.3.9` | 1.3.9, **deprecated on npm** | No (v13-era; discord.js 14 has native modals) | **Remove**. |
+| `sqlite3 ^5.1.6` | 6.0.1 | No (dialect is `mysql`; `storage` at `database.js:15` is ignored) | **Remove** (removes the `tar`/`node-gyp` critical chain). |
+| `image-size ^1.0.2`, `buffer-image-size ^0.6.4`, `languagedetect ^2.0.0`, `uuid ^9.0.0`, `url ^0.11.0`, `https ^1.0.0` | — | No | **Remove all**. Sequelize generates UUIDV4 itself. `url`/`https` shadow Node core modules. |
+| — (missing) | `nodemon` 3.1.14 | Used by `watch:dev`/`debug` scripts but not declared | Replace with `node --watch` (built into Node ≥ 18.11), or add as a devDependency. |
+| **Runtime: Node** (unspecified) | 24 LTS "Krypton" (maintenance until 2028-04-30), 26 LTS "Lithium" (active) | — | Add `"engines": { "node": ">=24" }` and `.nvmrc` (`24`). Node 18 reached EOL on 2025-04-30 and Node 20 on 2026-04-30. |
+
+After the cleanup, runtime dependencies go from 18 to **3**: `discord.js`, `sequelize`, `mysql2`. Re-auditing that set is Phase 1's acceptance test.
+
+### 2.5 Code quality and framework patterns
+
+| ID | Location | Observation | Recommendation |
+|---|---|---|---|
+| Q1 | `src/index.js` (whole file) | 11 `client.on(Events.InteractionCreate)` listeners each filter on `customId`. Every interaction runs through all of them, which is why `defaultMaxListeners` was raised. | One dispatcher. Slash commands → `client.commands`; components/modals → a `Map` keyed by a **customId prefix** (`vote:first:<voteUid>`, `results:publish:<date>`). Each command module exports its own `components` handlers. This is the pattern in the discord.js guide's command/event handler sections. |
+| Q2 | `src/index.js:45,1127` | State kept in module variables between interactions | Encode state in `customId` (≤ 100 chars) or in the DB. Never in process memory (fixes S8 and survives restarts). |
+| Q3 | `src/index.js:443–467,768–792,870–894,975–999` and 6 command files | The same "build options from rows" and "month picker" code is copy-pasted ~10 times. Each copy builds an unused `bookObject` and calls `getDisplayName` for nothing. | `src/ui/selects.js` → `buildMonthSelect(rows, customId)` and `buildBookSelect(books, customId)`, with truncation to 100 chars and pagination/autocomplete beyond 25. |
+| Q4 | `src/index.js:815–1105` | Three near-identical vote-step handlers | One parametric handler: `rank ∈ {first, second, third}`, next-rank derived, excluded IDs taken from the stored ballot. |
+| Q5 | `src/index.js:202–282` | `getVoteResults` returns `[monthString, totalCount, ...records]` and callers index `results[0]`, `results[1]`, `results[2..]` | Return `{ month, totalBallots, standings: [...] }`; keep it a **pure function** of `(books, ballots)` so it is unit-testable. |
+| Q6 | everywhere | `for (const k in array)` over arrays; `await x.then(...)` mixed with `await`; `if (x) return true; else return false` | `for…of`/`.map`, plain `await`, `return count > 0`. ESLint `no-restricted-syntax` (ForIn), `prefer-const`, `no-undef` (catches B1 and B8 at lint time), `no-cond-assign` (catches B3), `require-await`, `@typescript-eslint/no-floating-promises` or `promise/catch-or-return` (catches B6). |
+| Q7 | `src/data/models/Votes.js:28` | Ballot stored as a JSON string in `MEDIUMTEXT`, parsed in a loop | Normalize: `ballot_entries(ballot_id, book_uid, rank)` with `UNIQUE(ballot_id, rank)` and `UNIQUE(ballot_id, book_uid)`, plus `ballots(guild_id, month, user_id)` `UNIQUE`. Tallying becomes one `GROUP BY` query. |
+| Q8 | `src/data/models/Books.js:46`, `src/data/models/ChannelRef.js`, `src/data/models/Guilds.js` | Dead column (`Books.votes`), dead model (`ChannelRef` is synced but never queried), and `Guilds` is written but only read nowhere | Remove `ChannelRef` and `Books.votes`. Repurpose `Guilds` to hold per-guild settings (`botm_channel_id`, timezone), replacing `Channels.botm_channel_flag`. |
+| Q9 | Models | No associations; `Botms` duplicates all `Books` columns | `Botms` becomes `(guild_id, month, book_uid FK → books, chosen_by, chosen_at)` with `UNIQUE(guild_id, month)`; `belongsTo(Books)`. Ratings become `ratings(botm_id, user_id, stars)` with `UNIQUE(botm_id, user_id)`, and the average is computed, not stored (fixes S6). |
+| Q10 | `src/index.js` (45 `console.log`/`console.error` calls) | Debug dumps of whole model instances and user tags (e.g. 677, 761, 1206) | A small logger (`pino`, or `console` with levels behind `LOG_LEVEL`). Log IDs, not objects. |
+| Q11 | `src/data/config/database.js:13–25` | Hard-coded dialect, fixed `-05:00` offset (wrong half the year under DST), dead `storage` option | A `src/config.js` that reads and **validates** env vars once (fail fast on a missing `DISCORD_TOKEN`/`DB_*`). Use `timezone: '+00:00'` and store UTC; month keys are `DATEONLY` anyway. |
+| Q12 | `src/index.js:1484–1511` | `client.login()` happens before the DB is authenticated/synced; `main()` isn't awaited; no graceful shutdown | Order: load config → `db.authenticate()` → run migrations → `client.login()`. Handle `SIGTERM`/`SIGINT` → `client.destroy()` + `sequelize.close()`. |
+| Q13 | `src/commands/utility/*.js`, `src/commands/fun/ping.js`, `src/commands/info/genre.js` | Tutorial scaffolding (`/user`, `/server`, `/ping`) and a stub (`/genre` always says "not set") | Remove them, or implement `/genre` properly. Fewer registered commands is less user confusion. |
+| Q14 | `src/index.js:564,599,690,1350` | Hard-coded maintainer name in embed footers; `**bold**` in footers (footers don't render markdown **(unverified)**); `:first_place:` shortcodes in embed titles (bot-sent shortcodes may render literally **(unverified)**, Unicode 🥇 is safe) | Centralize embed construction in `src/ui/embeds.js`; take the footer text from config. |
+| Q15 | repo root | Empty `README.md`; no tests (`"test"` exits 1); no lint; no CI; mixed snake/camel naming; no type checking | See Phase 4. |
+
+---
+
+## 3. Phased plan
+
+Each phase leaves the bot deployable. The phases are ordered by risk reduction per unit of effort. Effort is a rough guide for one developer: **S** < ½ day, **M** ½–2 days, **L** > 2 days.
+
+### Phase 0: Safety net (no behavior change) · S
+
+Do this before touching any logic.
+
+| # | Task | Files | Done when |
+|---|---|---|---|
+| 0.1 | **Back up the production MySQL database** (`mysqldump`). Phases 1 and 3 include schema migrations. | — | Dump stored off-host. |
+| 0.2 | Record what production actually runs: `node -v`, `npm ls --depth=0` on the host. This settles whether S1 is live. | — | Versions noted in the PR description. |
+| 0.3 | Stop ignoring the lockfile: delete the `package-lock.json` line from `.gitignore`, then commit `package-lock.json`. Use `npm ci` on deploy. | `.gitignore`, `package-lock.json` (new) | `npm ci` reproduces the tree. |
+| 0.4 | Fix scripts and metadata: `"main": "src/index.js"`; `"start": "node --env-file=.env.prod src/index.js"`; `"dev": "node --watch --env-file=.env.test src/index.js"`; `"private": true`; `"engines": {"node": ">=24"}`; add `.nvmrc` with `24`. (Keep `dotenv` until 2.3 if you prefer to change less at once.) | `package.json`, `.nvmrc` (new) | `npm start` boots (fixes B19). |
+| 0.5 | Add ESLint (flat config) with `no-undef`, `no-cond-assign`, `no-implicit-globals`, `no-restricted-syntax: ForInStatement`, `prefer-const`, plus a floating-promise rule. Run it, **don't fix yet**, and save the report. It should mechanically surface B1, B3, B6 and B8. | `eslint.config.js` (new), `package.json` (`devDependencies`, `"lint"` script) | Report attached to the Phase 1 PR. |
+| 0.6 | Add `'use strict';` to the top of every `.js` file under `src/`, or wait for 0.5 lint to pass first. Strict mode turns the B8 implicit globals into immediate `ReferenceError`s, so do it **together with** 1.4, not before. | all `src/**/*.js` | — |
+
+### Phase 1: Stop the bleeding (security and crashes) · M
+
+| # | Task | Findings | Files |
+|---|---|---|---|
+| 1.1 | **Dependency purge and security bump.** Remove `erlpack`, `https`, `url`, `discord-modals`, `sqlite3`, `image-size`, `buffer-image-size`, `languagedetect`, `uuid`, `utf-8-validate`, `zlib-sync`, `bufferutil`. Bump `discord.js@^14.28.1`, `sequelize@^6.37.8`, `mysql2@^3.27.0`. Keep `undici`/`probe-image-size` until 2.4 rewrites their single call site, or do 2.4 now. **Acceptance: `npm audit` reports 0 critical/high.** | S1, S2, S9 | `package.json`, `package-lock.json` |
+| 1.2 | **Process-level safety net.** `process.on('unhandledRejection', err => log.error(err))` and `client.on(Events.Error, …)` so one bad interaction can't kill the bot. This is a backstop, not a fix. | S4 | `src/index.js` (top) |
+| 1.3 | **Per-handler try/catch.** Until Phase 3 merges the listeners, wrap the body of each of the 10 component/modal listeners (`src/index.js:398, 425, 494, 579, 611, 709, 1109, 1166, 1203, 1384`) in try/catch with a `safeReply(interaction, msg)` helper that picks `reply`/`followUp`/`editReply` based on `replied`/`deferred` state. | S4 | `src/index.js`, new `src/util/safeReply.js` |
+| 1.4 | **Crash fixes:** (a) delete the `/choosebotm` guard at 365–371 *and* the whole obsolete flow (424–576 + `src/commands/functions/chooseBotm.js`) → B1, B20. (b) `getDisplayName` → `async`, `guild.members.fetch(id).catch(() => null)`, return `member?.displayName ?? \`<@${id}>\`` → B2, A5. (c) `i === 1`/`i === 2`, guard `secondPlace`/`thirdPlace` null → B3. (d) `getBotmChannel(...)[0]?.channel_id`; skip the lookup for buttons other than publish → B5. (e) `await` every `send`/`update`/`showModal` → B6. (f) declare `const`/`let` for `wMonths`, `entry`, `id`, `title_split` (unused, delete it), `imgDescObject` → B8. | B1–B3, B5, B6, B8, B20 | `src/index.js`, `src/commands/functions/suggest.js:58`, delete `src/commands/functions/chooseBotm.js` |
+| 1.5 | **Fix `/getbotm` to read `Botms`.** Query `Botms.findOne({ where: { guild_id, date } })`. | B4 | `src/index.js:585` |
+| 1.6 | **Remove `globalVoteResults`.** Put the month in the button customId (`results:publish:${date}`, `results:cancel`) and re-read `date` from `interaction.customId` in the button handler. | S8 | `src/index.js:45,1127,1146,1150,1203–1381` |
+| 1.7 | **Tenant isolation.** Replace raw SQL in `vote.js:13` (and the deleted `chooseBotm.js`) with a guild-scoped Sequelize query, without a hard-coded schema: `Books.findAll({ attributes: ['date','month_string'], group: ['date','month_string'], where: { guild_id, date: { [Op.notIn]: literal-free subquery or second query } } })`. Two queries is fine at this scale. Scope `ratingDropdown` by `guild_id` (1456). | S7 | `src/commands/functions/vote.js`, `src/index.js:1456` |
+| 1.8 | **Migration #1** (first use of the migration tool from A9; can be a hand-run SQL script if 3.6 isn't in yet): drop the global unique indexes on `botms.date` and `botms.month_string`; add `UNIQUE(guild_id, date)`. Update `src/data/models/Botms.js:18,23` to match. **Check for collisions first** (`SELECT date, COUNT(DISTINCT guild_id) …`). | S7 | `src/data/models/Botms.js`, `migrations/0001-botms-per-guild-unique.js` (new) |
+| 1.9 | **Vote identity.** Key votes on `interaction.user.id` (all six sites in S5). **Migration #2:** add `user_id` column; backfill by fetching guild members and matching `username` (pre-2023 tags with `#dddd` need the discriminator stripped). Report unmatched rows rather than guessing. Add `UNIQUE(guild_id, date, user_id)`; replace find-then-create (732–762) with `findOrCreate`. | S5 | `src/index.js`, `src/data/models/Votes.js`, `migrations/0002-votes-user-id.js` (new) |
+| 1.10 | **Rating integrity.** New `Ratings` model `(botm book_uid, guild_id, user_id, stars)` with a `UNIQUE(book_uid, user_id)` upsert; compute `AVG/COUNT` on read. Existing `avg_rating`/`num_ratings` can't be split per user: keep them as a "legacy" seed, or announce a reset (**product decision for the maintainer**). | S6 | `src/data/models/Ratings.js` (new), `src/index.js:1448–1480`, `src/data/models/Botms.js:48–57` |
+| 1.11 | **Least-privilege intents and mentions.** `intents: [GatewayIntentBits.Guilds]`; `allowedMentions: { parse: [] }` on the client; at 1365 pass `allowedMentions: { parse: ['everyone'] }` to keep `@here`. Turn the privileged intents off in the Developer Portal afterwards. If 1.4(b) shows member fetches need `GuildMembers`, keep only that one. | S10, S12, A6 | `src/index.js:28–35,1364` |
+| 1.12 | **Input validation in `/suggest`.** `setMaxLength(255)` on title/author/URL inputs and `setMaxLength(7)` on month (`suggest.js:17–46`). Validate month with `/^(0[1-9]\|1[0-2])\/\d{4}$/`. Pages: `Number.isInteger(+pages) && pages > 0`. URL: `new URL(grURL)` with `protocol === 'https:'` and hostname `goodreads.com` / `*.goodreads.com`. | S11 | `src/commands/functions/suggest.js`, `src/index.js:120–136,646–652` |
+| 1.13 | **Admin re-check in handlers.** `if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) return safeReply(…)` in the `botmChannelSelect` and `publishResults` handlers. | S14 | `src/index.js:400,1221` |
+| 1.14 | **Contexts on `/getsuggestions`** (as an immediate patch: `.setDMPermission(false)`; Phase 2 converts all of them). | B7 | `src/commands/info/getSuggestions.js:7–10` |
+
+**Phase 1 exit criteria:** `npm audit` shows 0 critical/high. ESLint `no-undef`/`no-cond-assign`/floating-promise rules pass on `src/index.js`. A manual smoke test of every command (checklist in Appendix B) passes, including "suggester has left the server" and "only 2 books in month".
+
+### Phase 2: API and dependency modernization · S–M
+
+| # | Task | Findings | Files |
+|---|---|---|---|
+| 2.1 | Replace every `ephemeral: true` with `flags: MessageFlags.Ephemeral` on `reply`/`deferReply`/`followUp`, and delete it from `update()` calls. | A1 | `src/index.js`, all `src/commands/**/*.js` |
+| 2.2 | Delete `fetchReply: true`. | A2 | `src/index.js:1160,1444` |
+| 2.3 | Replace `.setDMPermission(false)` with `.setContexts(InteractionContextType.Guild)` on all commands. Drop `dotenv` in favor of `--env-file` (already in 0.4 scripts). | A3, A10 | 10 files under `src/commands/`, `src/index.js:1`, `package.json` |
+| 2.4 | **Rewrite `getBookDetails`** with global `fetch` + `AbortSignal.timeout(10_000)` + `res.ok` checks. Use the search result's `cover_i` → `https://covers.openlibrary.org/b/id/${cover_i}-L.jpg?default=false` instead of probing every ISBN's image (see §4 for why). Request `fields=key,title,author_name,cover_i,isbn,language` to shrink the payload. Fetch the description from `https://openlibrary.org${work.key}.json` (HTTPS). Send a descriptive `User-Agent`. Then remove `undici` and `probe-image-size`. | S2, S13, B15 | `src/index.js:138–199` → `src/services/openLibrary.js` (new), `package.json` |
+| 2.5 | `Events.GuildCreate` instead of the string literal. | A4 | `src/index.js:1502` |
+| 2.6 | Move command registration into `src/deploy-commands.js` (an `npm run deploy:commands` script); remove `main()` from `ClientReady`/`guildCreate`. | A7 | `src/index.js:77–101,1486,1506`, `src/deploy-commands.js` (new), `package.json` |
+| 2.7 | `/setbotmchannel` → `ChannelSelectMenuBuilder().setChannelTypes(ChannelType.GuildText)`. Store the result in `Guilds.botm_channel_id`, which also fixes B16. Then delete `setGuildChannels` (309–329, and its calls at 399, 616, 1116, 1505) and the `Channels`/`ChannelRef` models (migration #3 drops the tables, after a backup). Use `client.channels.fetch(id)` instead of `cache.get` (1207). | A8, B13, B16 | `src/commands/functions/setBotmChannel.js`, `src/data/models/Guilds.js`, delete `src/data/models/Channels.js` and `src/data/models/ChannelRef.js`, `src/index.js` |
+| 2.8 | Add `deferUpdate()`/`deferReply()` before multi-query work in the vote, results, publish and suggestion handlers; use `editReply` afterwards. | B12 | `src/index.js` handlers |
+
+### Phase 3: Restructure (framework patterns) · L
+
+Target layout. Each new file replaces the line ranges noted:
+
+```
+src/
+  index.js                    # bootstrap only: config → db → migrations → login → signals (≈40 lines)
+  config.js                   # validated env (Q11)
+  deploy-commands.js          # (2.6)
+  db/
+    index.js                  # ← src/data/config/database.js
+    models/{Book,Botm,Ballot,BallotEntry,Rating,Guild}.js   # ← src/data/models/*.js (Q7–Q9)
+    migrations/0001-…js …     # Umzug (A9)
+  events/
+    ready.js  guildCreate.js  interactionCreate.js          # single dispatcher (Q1)
+  commands/
+    suggest.js   (data + execute + modal handler ← index.js:611–706)
+    vote.js      (data + execute + vote:* handlers ← index.js:709–1106)
+    voteResults.js (+ results:* button handlers ← index.js:1109–1163, 1203–1381)
+    getSuggestions.js (← index.js:1166–1200)
+    getBotm.js   (← index.js:579–608)
+    rate.js      (+ rate:* handlers ← index.js:1384–1481)
+    setBotmChannel.js
+  services/
+    voting.js        # pure tally + tie-break (Q5, B14) ← index.js:202–282
+    openLibrary.js   # (2.4)
+    months.js        # parseMonth/formatMonth ← index.js:120–136
+  ui/
+    selects.js  embeds.js     # (Q3, Q14, B9, B11)
+  util/
+    safeReply.js  members.js  logger.js
+```
+
+| # | Task | Findings |
+|---|---|---|
+| 3.1 | **Single `interactionCreate` dispatcher**: `isChatInputCommand` → `client.commands`; `isMessageComponent`/`isModalSubmit` → handler looked up by `customId.split(':')[0]` from a registry each command module exports. One try/catch around everything with `safeReply`. Delete `defaultMaxListeners` (A11). | Q1, S4, A11 |
+| 3.2 | **customId convention**: `<command>:<action>[:<arg>…]`, at most 100 chars. All cross-step state is carried there or in the DB. | Q2, S8 |
+| 3.3 | **Vote flow as one parametric handler** (`vote:rank:<first\|second\|third>:<ballotId>`); excluded books read from the ballot, not from closure variables (the `firstChoiceUid` let-bindings at 711–713 never survive between interactions anyway). Reject votes for months that already have a BOTM. | Q4 |
+| 3.4 | **>25 options**: replace month `StringSelectMenu`s with a slash option + **autocomplete** (`setAutocomplete(true)`, filter on input, return ≤ 25), or paginate with Prev/Next buttons. Truncate labels to 100 chars with `…`. | B9, B10 |
+| 3.5 | **Long lists in embeds**: `/getsuggestions` and `/voteresults` render as embeds (≤ 25 fields, 1024 chars per field value, verified in builders `dist/index.js:158`) and paginate past that. | B11 |
+| 3.6 | **Schema v2 via migrations** (backup first): `Botm(guild_id, month, book_uid FK, chosen_by, chosen_at, UNIQUE(guild_id, month))`; `Ballot`/`BallotEntry` (Q7) with a data migration from `votes.votes` JSON; `Rating` (1.10); drop `books.votes`. Add `Book.hasOne(Botm)`, etc. Store `chosen_by` separately from `submitted_by` (B17). | Q7–Q9, B17 |
+| 3.7 | **Tie-break rule** in `services/voting.js`: score → most first-place votes → most second-place → earliest `createdAt`. Show "tie broken by …" in the publish preview. Agree the rule with the club first. | B14 |
+| 3.8 | Remove the tutorial commands (`src/commands/utility/user.js`, `src/commands/utility/server.js`, `src/commands/fun/ping.js`) and either implement or remove `src/commands/info/genre.js`. | Q13 |
+
+### Phase 4: Quality and operations · M
+
+| # | Task | Files |
+|---|---|---|
+| 4.1 | **Unit tests** with `node:test` (no new dependency) for the pure modules: `services/months.js` (valid/invalid months incl. `13/2024`, `3/2024`), `services/voting.js` (scoring, ties, 1–2 book months, empty ballots), the rating average. Replace the `"test"` script. | `test/*.test.js` (new), `package.json` |
+| 4.2 | **Integration test** for one vote round-trip against MySQL in Docker (CI service container), or skip and rely on 4.1 plus the manual checklist. | `test/integration/` (optional) |
+| 4.3 | **CI** (GitHub Actions): `npm ci` → `npm run lint` → `npm test` → `npm audit --audit-level=high`. Plus **Dependabot** (`.github/dependabot.yml`, weekly npm and github-actions). | `.github/workflows/ci.yml`, `.github/dependabot.yml` (new) |
+| 4.4 | **Logging**: replace `console.log` with `src/util/logger.js` (levels, no full model dumps, no user tags at info level). | Q10 |
+| 4.5 | **README**: purpose, required env vars (`DISCORD_TOKEN`, `CLIENT_ID`, `GUILD_ID` optional, `DB_*`), required bot permissions (View Channel, Send Messages, Embed Links, Mention Everyone if `@here` is kept), `npm run deploy:commands`, how to run migrations. Add `.env.example` (no secrets). Add a `LICENSE` file matching `"license": "ISC"`. | `README.md`, `.env.example`, `LICENSE` |
+| 4.6 | Optional: Prettier, and `// @ts-check` + JSDoc with `checkJs` (cheap type safety without a TypeScript build). | `jsconfig.json` |
+
+### Phase 5: Optional / later
+
+- **discord.js v15.** As of 2026-12-17, npm `latest` is 14.28.1 and v15 exists only as `dev` builds. Once Phase 2 removes every `@deprecated` usage, the v15 jump should be mostly mechanical. Re-check its migration guide when it ships; this plan doesn't attempt it.
+- **TypeScript** conversion, if the project grows.
+- **Components V2** (`TextDisplay`/`Container`, present in builders 1.15) could give richer results layouts than embeds. Purely cosmetic.
+- **Scheduled reminders** (e.g. a voting deadline) via a lightweight scheduler. A feature, not modernization.
+
+---
+
+## 4. External API notes (Open Library)
+
+`getBookDetails` (`src/index.js:146–199`) currently:
+1. calls `search.json` with `limit=1`;
+2. for **each ISBN** of the first result, serially fetches the ISBN-keyed cover URL **twice** via `probe-image-size` to detect Open Library's tiny placeholder image;
+3. calls the `/api/volumes/brief/isbn/…` endpoint over **plain HTTP** to find an English edition and description.
+
+Recommended replacement (Phase 2.4): use `cover_i` from the search doc with `covers.openlibrary.org/b/id/<cover_i>-L.jpg?default=false`, check `res.ok`, and read the description from the Work record.
+
+**Verified from Open Library's own source** (`internetarchive/openlibrary` @ `b9f32bb`, `openlibrary/coverstore/code.py:320–365`):
+- With `?default=false`, a cover that doesn't exist returns **HTTP 404** instead of the placeholder image (`_serve_default`: `default.lower() != "false"` gates the placeholder; otherwise `Response(status_code=404)`). This makes the whole image-size probe (`probe-image-size`, `src/index.js:139–143,162–165`) unnecessary: `res.ok` is the test.
+- `/b/id/<cover_id>` skips the lookup entirely (`cover_id = safeint(value)`) and gets cache-forever headers. `/b/isbn/<isbn>` does a DB lookup per request (`_query(category, key, normalized_isbn)`).
+
+**Unverified** (openlibrary.org itself isn't reachable from the audit environment; check https://openlibrary.org/dev/docs/api/covers before relying on these):
+- As far as I know, the Covers API documentation states that lookups by keys other than cover ID/OLID (i.e. ISBN) are rate-limited per IP (on the order of 100 requests per 5 minutes). The current loop, at 2 requests per ISBN serially, could hit that on a single popular book.
+- Open Library asks heavy API users to identify themselves with a descriptive `User-Agent`.
+- Whether `/api/volumes/brief/` is still the recommended endpoint. The Works API (`/works/<id>.json`) is the more direct source for `description`.
+
+---
+
+## Appendix A: Audit evidence
+
+**`npm audit`, latest-in-range lockfile** (15 vulns: 1 critical, 6 high, 6 moderate, 2 low):
+critical `tar` (via `sqlite3` → `node-gyp`); high `undici` (direct), `image-size` (direct), `sqlite3` (direct), `@fastify/busboy`, `cacache`, `node-gyp`; moderate `uuid` (direct), `sequelize` (via `uuid`), `glob`, `rimraf`, `make-fetch-happen`, `@npmcli/move-file`; low `@tootallnate/once`, `http-proxy-agent`.
+
+**`npm audit`, floor-version lockfile** (21 vulns: 3 critical, 8 high, 8 moderate, 2 low): adds critical `mysql2` and `sequelize` (GHSA-6457-6jrx-69cr, GHSA-v8fg-2rw7-q452); high `probe-image-size` and `@mapbox/node-pre-gyp`; moderate `discord.js`/`@discordjs/rest`/`file-type`.
+
+**Every advisory above traces to a package this plan removes or bumps in Phase 1.1 / 2.4.**
+
+**Unused dependencies:** `grep` for `require('<pkg>')` across `src/` finds 0 hits for 13 of the 18 declared packages. `mysql2` (loaded by Sequelize), `bufferutil` and `zlib-sync` (optional, loaded by `ws`/`@discordjs/ws`) are loaded indirectly.
+
+## Appendix B: Manual smoke-test checklist (run after each phase)
+
+1. `/suggest` with: valid input; month `13/2024`; month `3/2024`; non-Goodreads URL; 300-char title; a book Open Library can't find.
+2. `/getsuggestions` for a month where one suggester **has left the server**; for a month with 15+ suggestions.
+3. `/vote` for a month with 1, 2, 3 and 5 books; vote twice (the second ballot must overwrite); rename your account between votes (Phase 1.9+: still one ballot).
+4. `/voteresults` → Publish, with no BOTM channel set; with 2 books; with a tie; two admins in different guilds at once.
+5. `/getbotm` shows the **chosen** book.
+6. `/rate` twice as the same user (Phase 1.10+: second rating replaces the first).
+7. Any command in a DM with the bot.
+8. Remove the bot's *Send Messages* permission in the BOTM channel and publish: the bot must report the error and stay up.
+
+## Appendix C: Open questions for the maintainer
+
+1. Which Node version and `node_modules` are on the production host today (Phase 0.2)? This settles whether S1's critical advisories are live.
+2. Is the bot multi-guild in practice, or one server? If one, S7/1.8 drop from High to Low, but the fix is still cheap.
+3. Ratings reset vs. keep legacy averages (1.10).
+4. Tie-break rule (3.7).
+5. Keep `@here` on publish? It requires the *Mention Everyone* permission.
