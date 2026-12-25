@@ -7,7 +7,7 @@ require('dotenv').config({ path: `./.env.${process.env.NODE_ENV}` });
 const db = require('./data/config/database.js');
 const { runMigrations } = require('./data/migrator.js');
 
-for (const model of ['Books', 'Botms', 'Votes', 'Ratings', 'Guilds', 'Channels', 'ChannelRef']) {
+for (const model of ['Books', 'Botms', 'Votes', 'Ratings', 'MonthLocks', 'Guilds', 'Channels', 'ChannelRef']) {
     require(`./data/models/${model}.js`);
 }
 

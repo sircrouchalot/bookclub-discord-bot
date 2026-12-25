@@ -1,9 +1,8 @@
 'use strict';
 
 const { SlashCommandBuilder } = require('discord.js');
-const { StringSelectMenuBuilder, ActionRowBuilder } = require('discord.js');
-const Botms = require("../../data/models/Botms");
-const { Sequelize } = require('sequelize');
+const { listMonths } = require('../../services/locks.js');
+const { buildMonthSelect } = require('../../util/monthSelect.js');
 
 module.exports = {
     data: new SlashCommandBuilder()
@@ -12,47 +11,18 @@ module.exports = {
         .setDMPermission(false),
     /** @param {import('discord.js').ChatInputCommandInteraction} interaction */
     async execute(interaction) {
+        const dates = await listMonths('ratings', interaction.guild.id, { locked: false });
 
-        // Get all dates for votes in Votes table
-        const dates = await Botms.findAll({
-            attributes: [
-                [Sequelize.fn('DISTINCT', Sequelize.col('date')), 'date'],
-                'month_string'
-            ],
-            where: {
-                guild_id: interaction.guild.id,
-            },
-            order: [['date', 'DESC']]
-        });
-
-        const stringSelect = [];
-
-        if ((dates) && Object.keys(dates).length > 0) {
-            for (const entry of dates) {
-                stringSelect.push({
-                    label: `${entry.month_string}`,
-                    value: `${entry.month_string}//${entry.date}`
-                })
-
-            };
-        } else {
-            // return await interaction.reply({
-            //     content: "There was an error. Not sure what happened. If it keeps happening, let Alex know.",
-            //     ephemeral: true
-            // })
+        if (dates.length === 0) {
+            return await interaction.reply({
+                content: 'There are no books open for rating right now.',
+                ephemeral: true
+            });
         }
-
-        // Choose Month from list of months in database
-        const monthSelect = new ActionRowBuilder().addComponents(
-            new StringSelectMenuBuilder()
-                .setCustomId('rateMonthSelect')
-                .setPlaceholder('Select Month')
-                .addOptions(stringSelect),
-        );
 
         await interaction.reply({
             content: "",
-            components: [monthSelect],
+            components: [buildMonthSelect('rateMonthSelect', dates)],
             ephemeral: true
         });
     }

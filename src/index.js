@@ -22,6 +22,7 @@ const path = require('node:path');
 const { Op } = require("sequelize");
 const { findBook } = require('./services/openLibrary.js');
 const { formatMonth } = require('./services/months.js');
+const { isLocked, setLocked } = require('./services/locks.js');
 const { validateSuggestion } = require('./services/suggestionInput.js');
 const { safeReply } = require('./util/safeReply.js');
 const { MAX_EMBED_TITLE, MAX_EMBED_DESCRIPTION, MAX_SELECT_LABEL, truncate, webUrlOrNull } = require('./util/text.js');
@@ -203,6 +204,13 @@ async function doesBotmExist(date, guildId) {
     return (await Botms.count({ where: { date: date, guild_id: guildId } })) > 0;
 }
 
+// Why a month can't be voted on, or null if voting is open
+async function getVotingClosedMessage(date, guildId) {
+    if (await doesBotmExist(date, guildId)) return `Voting for ${formatMonth(date)} has closed.`;
+    if (await isLocked('voting', guildId, date)) return `Voting for ${formatMonth(date)} is locked.`;
+    return null;
+}
+
 // Set Guild Channels
 async function setGuildChannels(guild) {
     for (const channel of guild.channels.cache.values()) {
@@ -332,6 +340,24 @@ onInteraction(async interaction => {
     });
 })
 
+// /LOCK and /UNLOCK - Handles choosing the month to lock or unlock
+onInteraction(async interaction => {
+    if (!interaction.isStringSelectMenu()) return;
+
+    const [action, kind] = interaction.customId.split(':');
+    if (action !== 'lock' && action !== 'unlock') return;
+    if (kind !== 'voting' && kind !== 'ratings') return;
+
+    const date = interaction.values[0].split('//')[1];
+    await setLocked(kind, interaction.guild.id, date, action === 'lock');
+
+    const name = kind === 'voting' ? 'Voting' : 'Rating';
+    await interaction.update({
+        content: `${name} for ${formatMonth(date)} is now ${action === 'lock' ? 'locked' : 'open'}.`,
+        components: []
+    });
+});
+
 // /GETBOTM - Handles selecting a month to grab the Book of the Month's information
 onInteraction(async interaction => {
     if (!interaction.isStringSelectMenu() || interaction.customId !== 'botmMonthSelect') return;
@@ -445,8 +471,9 @@ onInteraction(async interaction => {
     const date = interaction.values[0].split('//')[1];
     const guildId = interaction.guild.id;
 
-    if (await doesBotmExist(date, guildId)) {
-        return await interaction.update({ content: `Voting for ${formatMonth(date)} has closed.`, components: [] });
+    const closedMessage = await getVotingClosedMessage(date, guildId);
+    if (closedMessage) {
+        return await interaction.update({ content: closedMessage, components: [] });
     }
 
     const books = await Books.findAll({ where: { date: date, guild_id: guildId }, raw: true });
@@ -478,8 +505,9 @@ onInteraction(async interaction => {
     }
 
     const date = book.date;
-    if (await doesBotmExist(date, guildId)) {
-        return await interaction.update({ content: `Voting for ${formatMonth(date)} has closed.`, components: [] });
+    const closedMessage = await getVotingClosedMessage(date, guildId);
+    if (closedMessage) {
+        return await interaction.update({ content: closedMessage, components: [] });
     }
 
     // Keep only the choices made before this step. A first choice starts a new
@@ -718,6 +746,10 @@ onInteraction(async interaction => {
             return await interaction.update({ content: 'There is no Book of the Month to rate for that month.', components: [] });
         }
 
+        if (await isLocked('ratings', guild.id, date_ts)) {
+            return await interaction.update({ content: `Rating for ${formatMonth(date_ts)} is locked.`, components: [] });
+        }
+
         const starSelect = [
         {
             label: '0.5 star', 
@@ -780,6 +812,10 @@ onInteraction(async interaction => {
 
         if (!book) {
             return await interaction.update({ content: 'That book is no longer available to rate.', components: [] });
+        }
+
+        if (await isLocked('ratings', interaction.guild.id, book.date)) {
+            return await interaction.update({ content: `Rating for ${formatMonth(book.date)} is locked.`, components: [] });
         }
 
         // One rating per person: rating again replaces the earlier one

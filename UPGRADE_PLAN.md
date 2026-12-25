@@ -245,7 +245,25 @@ Also fixed because Phase 1 depended on it: B16 (choosing a new channel had no ef
 
 **Deploy steps:** (1) back up the database; (2) stop the bot; (3) `npm ci --omit=dev`; (4) `npm run migrate`; (5) `npm start`; (6) try `/suggest`; (7) turn off the privileged intents. To roll back, redeploy the old code; the new schema works with it.
 
-**Known limits left for Phase 3:** months with roughly 15 or more suggestions still exceed Discord's 2,000-character limit in `/getsuggestions` and `/voteresults` (3.5), which also blocks publishing for them. Every month menu except `/vote` still fails past 25 months (3.4). Both now show an error instead of crashing the bot.
+**Known limits left for Phase 3:** months with roughly 15 or more suggestions still exceed Discord's 2,000-character limit in `/getsuggestions` and `/voteresults` (3.5), which also blocks publishing for them. Month menus other than `/vote`, `/rate`, `/lock` and `/unlock` still fail past 25 months (3.4). Both now show an error instead of crashing the bot.
+
+#### Added after Phase 1: locking (branch `claude/lock-voting-ratings`)
+
+`/lock` and `/unlock` (admins only by default) stop or reopen voting or ratings for one month in one server. A lock is a row in the new `month_locks` table, which `db.sync()` creates on startup, so no migration is needed. Locks are checked when a choice is submitted as well as when the menu is built, so a menu that was already open can't get around one. Votes and ratings already recorded are kept, and a locked month can still be published.
+
+#### Database evaluation (2026-12-25)
+
+**Recommendation: stay on MySQL for now. If the bot and its database share one machine, move to SQLite when Phase 3 splits up the data layer, using a maintained driver instead of Sequelize.**
+
+| Option | Fit | Why |
+|---|---|---|
+| MySQL (current) | Good | Works, and Phase 1 added the constraints that were missing. The cost is running and backing up a server. |
+| SQLite, keeping Sequelize 6 | Poor | All 35 scenarios pass on it with only the connection config changed. But Sequelize 6 only supports the `sqlite3` package, whose README says it is deprecated and unmaintained, and which brings back a high-severity `tar` advisory. Sequelize 7 is still in alpha. |
+| SQLite with `better-sqlite3` or `node:sqlite` | **Best on one machine** | One file, no server or password. `better-sqlite3` is maintained; `node:sqlite` is a release candidate in Node 24. Requires replacing about 30 Sequelize calls. The file must be on a local disk, not a network share, and backed up with `VACUUM INTO`, not copied while in use. |
+| PostgreSQL | No gain | Another server to run, with nothing this bot needs that MySQL lacks. |
+| Google Sheets, Notion | Poor | No unique constraints or transactions, which are what prevent double votes and half-published results. |
+
+Changing how the data is stored matters more than changing the engine, on any of them: (1) one row per vote choice instead of JSON text in `votes.votes`; (2) one `months` row per server and month holding its status, locks and chosen book, replacing `month_locks`, the repeated `month_string`, and the copy of the book's details in `botms`.
 
 ### Phase 2: API and dependency modernization · S–M
 
