@@ -344,7 +344,7 @@ src/
 
 #### 3.6 in detail: SQLite
 
-**Check first:** the bot's host keeps files on a local disk between restarts and deploys (some container hosts don't, and SQLite shouldn't sit on a network share), and nothing else reads the MySQL database.
+**Ready to start** (confirmed 2026-12-25): the bot will run in its own Proxmox container with a local disk (`deploy/README.md`), and nothing else reads the MySQL database. Keep the database file in `/var/lib/bookclub-bot`, outside the code folder and writable by the service (`StateDirectory=` in `deploy/bookclub-bot.service`). The container backup then includes it.
 
 Do this after 3.1–3.3, in this order:
 

@@ -1,0 +1,21 @@
+# Runs the bot, and restarts it after a crash or a reboot. See deploy/README.md.
+[Unit]
+Description=Book club Discord bot
+Wants=network-online.target
+After=network-online.target
+# Keep trying for as long as it takes, for example while the internet is down
+StartLimitIntervalSec=0
+
+[Service]
+User=bookclub
+WorkingDirectory=/opt/bookclub-bot
+Environment=NODE_ENV=prod
+ExecStart=/usr/bin/node src/index.js
+Restart=always
+# Don't shorten this much. Discord resets a bot's token after 1,000 logins in 24
+# hours, and restarting every 2 minutes is at most 720.
+RestartSec=2min
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
