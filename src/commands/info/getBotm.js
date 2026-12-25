@@ -1,3 +1,5 @@
+'use strict';
+
 const { SlashCommandBuilder } = require('discord.js');
 const { StringSelectMenuBuilder, ActionRowBuilder } = require('discord.js');
 const Botms = require("../../data/models/Botms.js");
@@ -12,6 +14,7 @@ module.exports = {
 		// 		.setDescription('Type in which month you need the book for (mm/yyyy).')
 		// ),
 		,
+	/** @param {import('discord.js').ChatInputCommandInteraction} interaction */
 	async execute(interaction) {
 		// Grab Months from db
 		const monthList = await Botms.findAll({
@@ -23,13 +26,13 @@ module.exports = {
 			order: [['date', 'DESC']]
 		})
 
-		let monthSelect = [];
+		const monthSelect = [];
 
 		if ((monthList) && Object.keys(monthList).length > 0) {
-			for (const entry in monthList) {
+			for (const entry of monthList) {
 				monthSelect.push({
-					label: `${monthList[entry].month_string}`,
-					value: `${monthList[entry].month_string}//${monthList[entry].date}`
+					label: `${entry.month_string}`,
+					value: `${entry.month_string}//${entry.date}`
 				})
 			}
 		} else {

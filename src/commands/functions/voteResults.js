@@ -1,3 +1,5 @@
+'use strict';
+
 const { SlashCommandBuilder } = require('discord.js');
 const { StringSelectMenuBuilder, ActionRowBuilder } = require('discord.js');
 const Votes = require("../../data/models/Votes.js");
@@ -9,6 +11,7 @@ module.exports = {
         .setDescription('Use this command to see the results of the voting for each month')
         .setDefaultMemberPermissions(0)
         .setDMPermission(false),
+    /** @param {import('discord.js').ChatInputCommandInteraction} interaction */
     async execute(interaction) {
         // Get all dates for votes in Votes table
         const dates = await Votes.findAll({
@@ -22,13 +25,13 @@ module.exports = {
             order: [['date', 'DESC']]
         });
 
-        let stringSelect = [];
+        const stringSelect = [];
 
         if ((dates) && Object.keys(dates).length > 0) {
-            for (const entry in dates) {
+            for (const entry of dates) {
                 stringSelect.push({
-                    label: `${dates[entry].month_string}`,
-                    value: `${dates[entry].month_string}//${dates[entry].date}`
+                    label: `${entry.month_string}`,
+                    value: `${entry.month_string}//${entry.date}`
                 })
 
             };
@@ -53,7 +56,7 @@ module.exports = {
                 components: [select],
                 ephemeral: true
             });
-        } catch(e) {
+        } catch {
             await interaction.reply({
                 content: "No one has voted for anything!",
                 ephemeral: true

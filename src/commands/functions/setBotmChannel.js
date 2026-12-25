@@ -1,5 +1,7 @@
+'use strict';
+
 const { SlashCommandBuilder } = require('discord.js');
-const { StringSelectMenuBuilder, ActionRowBuilder, TextInputBuilder, TextInputStyle } = require('discord.js');
+const { StringSelectMenuBuilder, ActionRowBuilder } = require('discord.js');
 const Channels = require("../../data/models/Channels");
 
 module.exports = {
@@ -8,6 +10,7 @@ module.exports = {
         .setDescription('Admin can set the channel where Book of the Month announcements are made')
         .setDefaultMemberPermissions(0)
         .setDMPermission(false),
+    /** @param {import('discord.js').ChatInputCommandInteraction} interaction */
     async execute(interaction) {
 
         const channelList = await Channels.findAll({
@@ -19,7 +22,7 @@ module.exports = {
         
         if (channelList) {
         
-            let channelNames = [];
+            const channelNames = [];
             channelList.forEach((entry) => {
 
                 channelNames.push( {
@@ -27,8 +30,6 @@ module.exports = {
                     value: `${entry.channel_id}`
                 })
             });
-
-            console.log(channelNames);
 
             const channelDrop = new ActionRowBuilder().addComponents(
                 new StringSelectMenuBuilder()

@@ -1,3 +1,5 @@
+'use strict';
+
 const { DataTypes } = require('sequelize');
 
 const sequelize = require(`../config/database.js`);
@@ -14,13 +16,11 @@ const Botms = sequelize.define('botms', {
     },
     date: {
 		  type: DataTypes.DATEONLY,
-		  allowNull: false,
-      unique: true
+		  allowNull: false
 	  },
     month_string: {
       type: DataTypes.STRING,
-      allowNull: false,
-      unique: true
+      allowNull: false
     },
     title: {
 		  type: DataTypes.STRING,
@@ -45,6 +45,8 @@ const Botms = sequelize.define('botms', {
 		  type: DataTypes.STRING,
 		  allowNull: true
 	  },
+    // avg_rating and num_ratings hold ratings from before the ratings table
+    // existed. They are only read, see getRatingSummary() in src/index.js.
     avg_rating: {
 	    type: DataTypes.FLOAT,
 		  allowNull: true,
@@ -55,6 +57,10 @@ const Botms = sequelize.define('botms', {
       allowNull: true,
       defaultValue: 0
     }
+}, {
+    indexes: [
+        { name: 'botms_guild_date_unique', unique: true, fields: ['guild_id', 'date'] }
+    ]
 });
 
 module.exports = Botms;

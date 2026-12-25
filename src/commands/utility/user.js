@@ -1,3 +1,5 @@
+'use strict';
+
 const { SlashCommandBuilder } = require('discord.js');
 
 module.exports = {
@@ -5,6 +7,7 @@ module.exports = {
 		.setName('user')
 		.setDescription('Provides information about the user.')
 		.setDMPermission(false),
+	/** @param {import('discord.js').ChatInputCommandInteraction} interaction */
 	async execute(interaction) {
 		// interaction.user is the object representing the User who ran the command
 		// interaction.member is the GuildMember object, which represents the user in the specific guild

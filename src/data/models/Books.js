@@ -1,3 +1,5 @@
+'use strict';
+
 const { Sequelize, DataTypes } = require('sequelize');
 
 const sequelize = require(`../config/database.js`);

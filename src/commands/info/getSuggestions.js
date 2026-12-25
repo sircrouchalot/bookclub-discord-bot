@@ -1,3 +1,5 @@
+'use strict';
+
 const { SlashCommandBuilder } = require('discord.js');
 const { StringSelectMenuBuilder, ActionRowBuilder } = require('discord.js');
 const Books = require("../../data/models/Books.js");
@@ -7,8 +9,9 @@ module.exports = {
     data: new SlashCommandBuilder()
         .setName('getsuggestions')
         .setDescription('Provides a list of book suggestions for a month you select.')
-        ,
+        .setDMPermission(false),
 
+    /** @param {import('discord.js').ChatInputCommandInteraction} interaction */
     async execute(interaction) {
         // Grab Months from db
         const monthList = await Books.findAll({
@@ -23,13 +26,13 @@ module.exports = {
         })
 
         //Build Month dropdwon
-        let monthSelect = [];
+        const monthSelect = [];
 
         if ((monthList) && Object.keys(monthList).length > 0) {
-            for (const entry in monthList) {
+            for (const entry of monthList) {
                 monthSelect.push({
-                    label: `${monthList[entry].month_string}`,
-					value: `${monthList[entry].month_string}//${monthList[entry].date}`
+                    label: `${entry.month_string}`,
+					value: `${entry.month_string}//${entry.date}`
                 })
             }
         } else {

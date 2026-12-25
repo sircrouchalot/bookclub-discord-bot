@@ -1,3 +1,5 @@
+'use strict';
+
 const { SlashCommandBuilder } = require('discord.js');
 
 module.exports = {
@@ -5,6 +7,7 @@ module.exports = {
 		.setName('server')
 		.setDescription('Provides information about the server.')
 		.setDMPermission(false),
+	/** @param {import('discord.js').ChatInputCommandInteraction} interaction */
 	async execute(interaction) {
 		// interaction.guild is the object representing the Guild in which the command was run
 		await interaction.reply({

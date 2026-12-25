@@ -221,6 +221,32 @@ Do this before touching any logic.
 
 **Phase 1 exit criteria:** `npm audit --omit=dev` shows 0 critical/high (requires 2.4). ESLint `no-undef`/`no-cond-assign`/floating-promise rules pass on `src/index.js`. A manual smoke test of every command (checklist in Appendix B) passes, including "suggester has left the server" and "only 2 books in month".
 
+#### Phase 1 status (2026-12-25, branch `claude/phase-1-security-crashes`)
+
+**Code complete, not deployed.** Line numbers elsewhere in this document still refer to `885bcec`; `src/index.js` is now 835 lines (was 1,510).
+
+| # | Status | Notes |
+|---|---|---|
+| 1.1, 2.4 | Done | 18 runtime dependencies are now 4 (`discord.js`, `sequelize`, `mysql2`, `dotenv`). `npm audit`: 0 critical, 0 high, 2 moderate (the accepted `uuid` issue, §2.4). Open Library lookups are in `src/services/openLibrary.js`; a failed lookup no longer blocks a suggestion. The `User-Agent` is a plain `bookclub-discord-bot`, with no project URL. |
+| 1.2, 1.3 | Done | Every listener is registered through `onInteraction()`, which logs the error and tells the user. |
+| 1.4, 0.6 | Done | `/choosebotm` and its handlers are deleted. `'use strict'` is on in all files. |
+| 1.5 | Done, corrected | `Botms.submitted_by` holds the admin who published (B17), so reading only `Botms` would have credited the wrong person. The suggester is read from `Books`. |
+| 1.6, 1.7, 1.14, 1.15 | Done | |
+| 1.8, 1.9 | Done | `migrations/0001`–`0003`, run with `npm run migrate`. A 50-line runner (`src/data/migrator.js`) is used instead of Umzug, which would have added 5 moderate advisories through a CLI library. The bot refuses to start on a database with pending migrations. |
+| 1.9 | Changed approach | No username backfill. Old ballots keep counting; when that person votes again, their old ballot is replaced. **This resolves B22**: the upgrade is safe while a vote is open. Someone who changed their username since casting an old ballot can still end up with two. |
+| 1.10 | Done, one decision open | One rating per person in the new `ratings` table. Old averages are kept and blended in, so nothing is lost; someone who rated before the change can rate once more. |
+| 1.11 | Done | Only the `Guilds` intent is requested. Turn off the three privileged intents in the Developer Portal **after** deploying, not before. |
+| 1.12 | Done | Bad rows already stored no longer break anything: invalid links are dropped, long titles cut, and `0003` rebuilds `month_string` from the date. |
+| 1.13 | Dropped | See S14. |
+
+Also fixed because Phase 1 depended on it: B16 (choosing a new channel had no effect while the old one was still flagged), B13 (channels are synced only for `/setbotmchannel`), and publishing is now all-or-nothing: if the announcement can't be posted, the choice isn't saved and can be retried.
+
+**Verified** by running the bot against MySQL 8.0 with only HTTP stubbed: 30 scenarios pass, and 9 deliberately reintroduced bugs were each caught. The migrations were tested on a database created by the old code, including an interrupted run, a second run, and the old code running on the new schema. **Not verified:** a live Discord connection or a live Open Library request.
+
+**Deploy steps:** (1) back up the database; (2) stop the bot; (3) `npm ci --omit=dev`; (4) `npm run migrate`; (5) `npm start`; (6) try `/suggest`; (7) turn off the privileged intents. To roll back, redeploy the old code; the new schema works with it.
+
+**Known limits left for Phase 3:** months with roughly 15 or more suggestions still exceed Discord's 2,000-character limit in `/getsuggestions` and `/voteresults` (3.5), which also blocks publishing for them. Every month menu except `/vote` still fails past 25 months (3.4). Both now show an error instead of crashing the bot.
+
 ### Phase 2: API and dependency modernization · S–M
 
 | # | Task | Findings | Files |
@@ -286,7 +312,7 @@ src/
 | 4.2 | **Integration test** for one vote round-trip against MySQL in Docker (CI service container), or skip and rely on 4.1 plus the manual checklist. | `test/integration/` (optional) |
 | 4.3 | **CI** (GitHub Actions): `npm ci` → `npm run lint` → `npm test` → `npm audit --audit-level=high`. Plus **Dependabot** (`.github/dependabot.yml`, weekly npm and github-actions). | `.github/workflows/ci.yml`, `.github/dependabot.yml` (new) |
 | 4.4 | **Logging**: replace `console.log` with `src/util/logger.js` (levels, no full model dumps, no user tags at info level). | Q10 |
-| 4.5 | **README**: purpose, required env vars (`DISCORD_TOKEN`, `CLIENT_ID`, `GUILD_ID` optional, `DB_*`), required bot permissions (View Channel, Send Messages, Embed Links, Mention Everyone if `@here` is kept), `npm run deploy:commands`, how to run migrations. Add `.env.example` (no secrets). Add a `LICENSE` file matching `"license": "ISC"`. | `README.md`, `.env.example`, `LICENSE` |
+| 4.5 | **README**: purpose, required env vars (`DISCORD_TOKEN`, `CLIENT_ID`, `GUILD_ID` optional, `DB_*`), required bot permissions (View Channel, Send Messages, Embed Links, Mention Everyone if `@here` is kept), `npm run deploy:commands`, how to run migrations. Add `.env.example` (no secrets), and widen `.gitignore` to `.env*` (S19). Document DB TLS (S18). Add a `LICENSE` file matching `"license": "ISC"`. | `README.md`, `.env.example`, `LICENSE` |
 | 4.6 | Optional: Prettier, and `// @ts-check` + JSDoc with `checkJs` (cheap type safety without a TypeScript build). | `jsconfig.json` |
 
 ### Phase 5: Optional / later
