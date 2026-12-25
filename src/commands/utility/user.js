@@ -1,19 +1,19 @@
 'use strict';
 
-const { SlashCommandBuilder } = require('discord.js');
+const { SlashCommandBuilder, InteractionContextType, MessageFlags } = require('discord.js');
 
 module.exports = {
 	data: new SlashCommandBuilder()
 		.setName('user')
 		.setDescription('Provides information about the user.')
-		.setDMPermission(false),
+		.setContexts(InteractionContextType.Guild),
 	/** @param {import('discord.js').ChatInputCommandInteraction} interaction */
 	async execute(interaction) {
 		// interaction.user is the object representing the User who ran the command
 		// interaction.member is the GuildMember object, which represents the user in the specific guild
 		await interaction.reply({
 			content: `This command was run by ${interaction.user.username}, who joined on ${interaction.member.joinedAt}.`,
-			ephemeral: true 
+			flags: MessageFlags.Ephemeral
 		});
 	},
 };

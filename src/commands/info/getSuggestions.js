@@ -1,6 +1,6 @@
 'use strict';
 
-const { SlashCommandBuilder } = require('discord.js');
+const { SlashCommandBuilder, InteractionContextType, MessageFlags } = require('discord.js');
 const { StringSelectMenuBuilder, ActionRowBuilder } = require('discord.js');
 const Books = require("../../data/models/Books.js");
 const { Sequelize } = require('sequelize');
@@ -9,7 +9,7 @@ module.exports = {
     data: new SlashCommandBuilder()
         .setName('getsuggestions')
         .setDescription('Provides a list of book suggestions for a month you select.')
-        .setDMPermission(false),
+        .setContexts(InteractionContextType.Guild),
 
     /** @param {import('discord.js').ChatInputCommandInteraction} interaction */
     async execute(interaction) {
@@ -38,7 +38,7 @@ module.exports = {
         } else {
             return await interaction.reply ({
                 content: "There have been no book suggestions at all! What are you doing? Suggest something!",
-                ephemeral: true
+                flags: MessageFlags.Ephemeral
             })
         }
 
@@ -53,7 +53,7 @@ module.exports = {
 		await interaction.reply({
 			content: "",
 			components: [monthDrop],
-			ephemeral: true
+			flags: MessageFlags.Ephemeral
 		}); 
     },
 };

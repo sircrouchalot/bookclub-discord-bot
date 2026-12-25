@@ -1,6 +1,6 @@
 'use strict';
 
-const { SlashCommandBuilder } = require('discord.js');
+const { SlashCommandBuilder, InteractionContextType, MessageFlags } = require('discord.js');
 const { listMonths } = require('../../services/locks.js');
 const { buildMonthSelect } = require('../../util/monthSelect.js');
 
@@ -17,7 +17,7 @@ module.exports = {
                 { name: 'Ratings', value: 'ratings' }
             ))
         .setDefaultMemberPermissions(0)
-        .setDMPermission(false),
+        .setContexts(InteractionContextType.Guild),
     /** @param {import('discord.js').ChatInputCommandInteraction} interaction */
     async execute(interaction) {
         const kind = interaction.options.getString('what', true) === 'ratings' ? 'ratings' : 'voting';
@@ -26,14 +26,14 @@ module.exports = {
         if (dates.length === 0) {
             return await interaction.reply({
                 content: `There are no months to lock ${kind} for.`,
-                ephemeral: true
+                flags: MessageFlags.Ephemeral
             });
         }
 
         await interaction.reply({
             content: `Which month do you want to lock ${kind} for?`,
             components: [buildMonthSelect(`lock:${kind}`, dates)],
-            ephemeral: true
+            flags: MessageFlags.Ephemeral
         });
     }
 }

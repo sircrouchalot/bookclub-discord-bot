@@ -25,6 +25,11 @@ const Guilds = sequelize.define('guilds', {
 	guild_locale: {
 		type: DataTypes.STRING,
 		allowNull: false
+	},
+	// Where results are announced, set with /setbotmchannel
+	botm_channel_id: {
+		type: DataTypes.STRING,
+		allowNull: true
 	}
 }); 
 

@@ -13,7 +13,9 @@
     "lint": "eslint .",
     "test": "echo \"Error: no test specified\" && exit 1",
     "migrate": "env NODE_ENV=prod node src/migrate.js",
-    "migrate:dev": "env NODE_ENV=test node src/migrate.js"
+    "migrate:dev": "env NODE_ENV=test node src/migrate.js",
+    "deploy:commands": "env NODE_ENV=prod node src/deploy-commands.js",
+    "deploy:commands:dev": "env NODE_ENV=test node src/deploy-commands.js"
   },
   "engines": {
     "node": ">=24"
@@ -23,7 +25,6 @@
   "license": "ISC",
   "dependencies": {
     "discord.js": "^14.29.0",
-    "dotenv": "^16.0.3",
     "mysql2": "^3.27.0",
     "sequelize": "^6.37.8"
   },

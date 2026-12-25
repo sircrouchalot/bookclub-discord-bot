@@ -2,12 +2,12 @@
 
 // Brings the database up to date: `npm run migrate` (production) or `npm run migrate:dev`.
 // Back the database up first.
-require('dotenv').config({ path: `./.env.${process.env.NODE_ENV}` });
+require('./util/loadEnv.js').loadEnv(['DB_NAME', 'DB_USER']);
 
 const db = require('./data/config/database.js');
 const { runMigrations } = require('./data/migrator.js');
 
-for (const model of ['Books', 'Botms', 'Votes', 'Ratings', 'MonthLocks', 'Guilds', 'Channels', 'ChannelRef']) {
+for (const model of ['Books', 'Botms', 'Votes', 'Ratings', 'MonthLocks', 'Guilds']) {
     require(`./data/models/${model}.js`);
 }
 

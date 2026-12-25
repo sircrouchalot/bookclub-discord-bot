@@ -1,6 +1,6 @@
 'use strict';
 
-const { SlashCommandBuilder } = require('discord.js');
+const { SlashCommandBuilder, InteractionContextType, MessageFlags } = require('discord.js');
 const { StringSelectMenuBuilder, ActionRowBuilder } = require('discord.js');
 const Botms = require("../../data/models/Botms.js");
 
@@ -8,7 +8,7 @@ module.exports = {
 	data: new SlashCommandBuilder()
 		.setName('getbotm')
 		.setDescription('Provides information about the current book of the month.')
-		.setDMPermission(false)
+		.setContexts(InteractionContextType.Guild)
 		// .addStringOption(option =>
 		// 	option.setName('month')
 		// 		.setDescription('Type in which month you need the book for (mm/yyyy).')
@@ -38,7 +38,7 @@ module.exports = {
 		} else {
 			return await interaction.reply({
 				content: "There are no Books chosen. Please vote and select a Book of the Month and try again.",
-				ephemeral: true
+				flags: MessageFlags.Ephemeral
 			})
 		}
 
@@ -53,7 +53,7 @@ module.exports = {
 		await interaction.reply({
 			content: "",
 			components: [monthDrop],
-			ephemeral: true
+			flags: MessageFlags.Ephemeral
 		});
 	},
 };

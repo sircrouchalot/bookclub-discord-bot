@@ -1,6 +1,6 @@
 'use strict';
 
-const { SlashCommandBuilder } = require('discord.js');
+const { SlashCommandBuilder, InteractionContextType, MessageFlags } = require('discord.js');
 const { StringSelectMenuBuilder, ActionRowBuilder } = require('discord.js');
 const Votes = require("../../data/models/Votes.js");
 const { Sequelize } = require('sequelize');
@@ -10,7 +10,7 @@ module.exports = {
         .setName('voteresults')
         .setDescription('Use this command to see the results of the voting for each month')
         .setDefaultMemberPermissions(0)
-        .setDMPermission(false),
+        .setContexts(InteractionContextType.Guild),
     /** @param {import('discord.js').ChatInputCommandInteraction} interaction */
     async execute(interaction) {
         // Get all dates for votes in Votes table
@@ -35,11 +35,6 @@ module.exports = {
                 })
 
             };
-        } else {
-            // return await interaction.reply({
-            //     content: "There was an error. Not sure what happened. If it keeps happening, let Alex know.",
-            //     ephemeral: true
-            // })
         }
 
         // Choose Month from list of months in database
@@ -54,12 +49,12 @@ module.exports = {
             await interaction.reply({
                 content: "",
                 components: [select],
-                ephemeral: true
+                flags: MessageFlags.Ephemeral
             });
         } catch {
             await interaction.reply({
                 content: "No one has voted for anything!",
-                ephemeral: true
+                flags: MessageFlags.Ephemeral
             })
         }
     }

@@ -125,6 +125,7 @@ IDs are referenced from the phased plan in §3.
 | A8 | `src/commands/functions/setBotmChannel.js` + `src/data/models/Channels.js` + `src/index.js:309–329` | Mirrors every guild channel into MySQL to build a `StringSelectMenu` | `ChannelSelectMenuBuilder().setChannelTypes(ChannelType.GuildText)`, or a slash-command channel option (`addChannelOption`). No mirror table, no 25-channel limit. |
 | A9 | `src/index.js:1494` | `sequelize.sync()` at startup as the schema mechanism; commented `sync({ force: true })` lines (1489–1493) are a data-loss footgun | Versioned migrations (Umzug or `sequelize-cli`). `sync()` without `alter` never changes existing tables, so the fixes to S7 and S5 can't ship without migrations anyway. |
 | A10 | `src/index.js:1` | `dotenv` for env files | Node ≥ 20.6 `--env-file=.env.${env}` (or `process.loadEnvFile`), which drops the dependency. Alternatively upgrade to dotenv 18, but note **dotenv 17+ logs to stdout by default (unverified for 18)**. |
+| A12 | `src/commands/functions/suggest.js` | *(Added in Phase 2.)* Modal built from `ActionRowBuilder` + `TextInputBuilder#setLabel` | `LabelBuilder` + `ModalBuilder#addLabelComponents`. Discord's component reference marks action rows with text inputs in modals as deprecated. |
 | A11 | `src/index.js:2` | `EventEmitter.defaultMaxListeners = 15` global mutation | Not needed once there is one `InteractionCreate` listener (§3 Phase 3). |
 
 ### 2.4 Dependencies
@@ -253,7 +254,7 @@ Also fixed because Phase 1 depended on it: B16 (choosing a new channel had no ef
 
 #### Database evaluation (2026-12-25)
 
-**Recommendation: stay on MySQL for now. If the bot and its database share one machine, move to SQLite when Phase 3 splits up the data layer, using a maintained driver instead of Sequelize.**
+**Decided: move to SQLite in Phase 3 (task 3.6), using a maintained driver instead of Sequelize. MySQL stays until then.**
 
 | Option | Fit | Why |
 |---|---|---|
@@ -278,7 +279,26 @@ Changing how the data is stored matters more than changing the engine, on any of
 | 2.7 | `/setbotmchannel` → `ChannelSelectMenuBuilder().setChannelTypes(ChannelType.GuildText)`. Store the result in `Guilds.botm_channel_id`, which also fixes B16. Then delete `setGuildChannels` (309–329, and its calls at 399, 616, 1116, 1505) and the `Channels`/`ChannelRef` models (migration #3: **first** copy each guild's flagged channel from `Channels` into `Guilds.botm_channel_id`, creating missing `Guilds` rows, since they are only written on join; then drop the tables. *Correction:* the first version dropped them without copying, losing every server's setting). Use `client.channels.fetch(id)` instead of `cache.get` (1207). | A8, B13, B16 | `src/commands/functions/setBotmChannel.js`, `src/data/models/Guilds.js`, delete `src/data/models/Channels.js` and `src/data/models/ChannelRef.js`, `src/index.js` |
 | 2.8 | Add `deferUpdate()`/`deferReply()` before multi-query work in the vote, results, publish and suggestion handlers; use `editReply` afterwards. | B12 | `src/index.js` handlers |
 
-### Phase 3: Restructure (framework patterns) · L
+#### Phase 2 status (2026-12-25, branch `claude/phase-2-modernize`)
+
+**Code complete, not deployed.** Runtime dependencies are now `discord.js`, `sequelize` and `mysql2`.
+
+| # | Status | Notes |
+|---|---|---|
+| 2.1, 2.3 | Done | A new lint rule, `@typescript-eslint/no-deprecated`, fails the build if a deprecated discord.js option comes back. It also found A12, which the audit missed; fixed. |
+| 2.2, 2.4, 2.5 | Done in Phase 1 | |
+| 2.3 (`dotenv`) | Done, changed approach | Uses `process.loadEnvFile()` in `src/util/loadEnv.js` rather than `--env-file`, which would only work when the bot is started through the npm scripts. Node reads `NAME=value` lines the same way, but not `NAME: value`, a leading byte-order mark, or `\"` inside double quotes. Missing required settings now stop the bot with a message naming them. |
+| 2.6 | Done | `npm run deploy:commands` (or `:dev`). **The bot no longer registers commands when it starts**, so this must be run whenever commands change. |
+| 2.7 | Done, changed approach | `migrations/0004` copies each server's channel into `guilds.botm_channel_id`. It does **not** drop `channels` and `channel_refs`: leaving them lets the previous version run on the same database, and they won't be carried over to SQLite. `/setbotmchannel` now warns if the bot can't post in the chosen channel. |
+| 2.8 | Done | The vote, results, publish and rating handlers answer Discord before running any query. |
+
+Also fixed: when two people pressed Publish at the same moment, the second was told the results were not published.
+
+**Verified** against MySQL 8.0 with only HTTP stubbed: 39 scenarios pass, and 5 more deliberately introduced bugs were each caught. Migration `0004` was tested on a database created by the original code, half-finished, run twice, and with the previous branch running on the result. **Not verified:** a live Discord connection, including whether Discord accepts the new form and channel menu.
+
+**Deploy steps, covering every phase so far:** (1) back up the database; (2) stop the bot; (3) `npm ci --omit=dev`; (4) `npm run migrate`; (5) `npm run deploy:commands`; (6) `npm start`; (7) try `/suggest` and `/setbotmchannel`; (8) turn off the privileged intents in the Developer Portal. After rolling back to a version from before Phase 2, its own startup restores its command list.
+
+### Phase 3: Restructure (framework patterns) and move to SQLite · L
 
 Target layout. Each new file replaces the line ranges noted:
 
@@ -288,9 +308,9 @@ src/
   config.js                   # validated env (Q11)
   deploy-commands.js          # (2.6)
   db/
-    index.js                  # ← src/data/config/database.js
-    models/{Book,Botm,Ballot,BallotEntry,Rating,Guild}.js   # ← src/data/models/*.js (Q7–Q9)
-    migrations/0001-…js …     # Umzug (A9)
+    index.js                  # opens the SQLite file, runs migrations (3.6)
+    books.js  votes.js  months.js  ratings.js  guilds.js    # all queries live here, one function each
+    migrations/0001-….sql …
   events/
     ready.js  guildCreate.js  interactionCreate.js          # single dispatcher (Q1)
   commands/
@@ -318,16 +338,35 @@ src/
 | 3.3 | **Vote flow as one parametric handler** (`vote:rank:<first\|second\|third>:<ballotId>`); excluded books read from the ballot, not from closure variables (the `firstChoiceUid` let-bindings at 711–713 never survive between interactions anyway). Reject votes for months that already have a BOTM. | Q4 |
 | 3.4 | **>25 options**: replace month `StringSelectMenu`s with a slash option + **autocomplete** (`setAutocomplete(true)`, filter on input, return ≤ 25), or paginate with Prev/Next buttons. Truncate labels to 100 chars with `…`. | B9, B10 |
 | 3.5 | **Long lists in embeds**: `/getsuggestions` and `/voteresults` render as embeds (≤ 25 fields, 1024 chars per field value, verified in builders `dist/index.js:158`) and paginate past that. | B11 |
-| 3.6 | **Schema v2 via migrations** (backup first): `Botm(guild_id, month, book_uid FK, chosen_by, chosen_at, UNIQUE(guild_id, month))`; `Ballot`/`BallotEntry` (Q7) with a data migration from `votes.votes` JSON; `Rating` (1.10); drop `books.votes`. Add `Book.hasOne(Botm)`, etc. Store `chosen_by` separately from `submitted_by` (B17). | Q7–Q9, B17 |
+| 3.6 | **Move to SQLite with a cleaner schema.** Replaces the earlier plan to restructure the tables in MySQL first, which would have meant migrating the data twice. Steps below. | Q7–Q9, B17 |
 | 3.7 | **Tie-break rule** in `services/voting.js`: score → most first-place votes → most second-place → earliest `createdAt`. Show "tie broken by …" in the publish preview. Agree the rule with the club first. | B14 |
 | 3.8 | Remove the tutorial commands (`src/commands/utility/user.js`, `src/commands/utility/server.js`, `src/commands/fun/ping.js`) and either implement or remove `src/commands/info/genre.js`. | Q13 |
+
+#### 3.6 in detail: SQLite
+
+**Check first:** the bot's host keeps files on a local disk between restarts and deploys (some container hosts don't, and SQLite shouldn't sit on a network share), and nothing else reads the MySQL database.
+
+Do this after 3.1–3.3, in this order:
+
+1. **Move every query into `src/db/`**, still on MySQL. Handlers stop touching models directly, so the switch happens in one folder.
+2. **Driver: `node:sqlite`**, built into Node, which would leave `discord.js` as the only runtime dependency. It is a release candidate in Node 24 and 26 and marked stable in Node's main branch. `better-sqlite3` is the fallback; its API is close, and version 13 installs without running a build script.
+3. **Schema.** Discord IDs are `TEXT`, because they are too large for JavaScript numbers.
+   - `guilds(guild_id, botm_channel_id)`
+   - `books(book_id, guild_id, date, title, author, pages, url, image_url, suggested_by, created_at)`
+   - `months(guild_id, date, voting_locked, ratings_locked, chosen_book_id, chosen_by, published_at)`, one row per server and month. Replaces `botms` and `month_locks`.
+   - `vote_choices(guild_id, date, user_id, rank, book_id)`, unique per rank and per book within a ballot. Replaces the JSON in `votes`.
+   - `ratings(book_id, user_id, stars)`, plus the old rating totals carried over on `books`.
+4. **Publishing must not hold a transaction open while posting to Discord.** On MySQL each transaction has its own connection. With one SQLite connection, a vote cast during that wait joins the publish transaction and is **lost** if the announcement fails (reproduced with `node:sqlite`). Save the choice, post, and undo the choice if posting fails.
+5. **One-time import**, `npm run import:mysql`: read from MySQL, write a new file in one transaction, then compare row counts and every month's results between the two before reporting success. Ballots without a `user_id` keep their username so they can still be replaced. MySQL is only read, so it remains the way back.
+6. **Backups:** `npm run backup`, using SQLite's backup function. Copying the file while the bot is running isn't safe.
+7. Remove `sequelize`, `mysql2` and the MySQL migrations once the new version has run for a while.
 
 ### Phase 4: Quality and operations · M
 
 | # | Task | Files |
 |---|---|---|
 | 4.1 | **Unit tests** with `node:test` (no new dependency) for the pure modules: `services/months.js` (valid/invalid months incl. `13/2024`, `3/2024`), `services/voting.js` (scoring, ties, 1–2 book months, empty ballots), the rating average. Replace the `"test"` script. | `test/*.test.js` (new), `package.json` |
-| 4.2 | **Integration test** for one vote round-trip against MySQL in Docker (CI service container), or skip and rely on 4.1 plus the manual checklist. | `test/integration/` (optional) |
+| 4.2 | **Integration tests** for suggesting, voting, publishing and rating. After 3.6 these can use an in-memory SQLite database, so CI needs no database server. | `test/integration/` |
 | 4.3 | **CI** (GitHub Actions): `npm ci` → `npm run lint` → `npm test` → `npm audit --audit-level=high`. Plus **Dependabot** (`.github/dependabot.yml`, weekly npm and github-actions). | `.github/workflows/ci.yml`, `.github/dependabot.yml` (new) |
 | 4.4 | **Logging**: replace `console.log` with `src/util/logger.js` (levels, no full model dumps, no user tags at info level). | Q10 |
 | 4.5 | **README**: purpose, required env vars (`DISCORD_TOKEN`, `CLIENT_ID`, `GUILD_ID` optional, `DB_*`), required bot permissions (View Channel, Send Messages, Embed Links, Mention Everyone if `@here` is kept), `npm run deploy:commands`, how to run migrations. Add `.env.example` (no secrets), and widen `.gitignore` to `.env*` (S19). Document DB TLS (S18). Add a `LICENSE` file matching `"license": "ISC"`. | `README.md`, `.env.example`, `LICENSE` |

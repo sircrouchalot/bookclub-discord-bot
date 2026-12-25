@@ -4,6 +4,7 @@
 //   no-cond-assign         -> `if (i = 1)` (B3)
 //   no-floating-promises   -> un-awaited send/update/showModal (B6)
 //   no-restricted-syntax   -> for...in over arrays (Q6)
+//   no-deprecated          -> discord.js options due for removal (A1-A3)
 const js = require('@eslint/js');
 const globals = require('globals');
 const tseslint = require('typescript-eslint');
@@ -47,6 +48,7 @@ module.exports = [
         },
         rules: {
             '@typescript-eslint/no-floating-promises': 'error',
+            '@typescript-eslint/no-deprecated': 'error',
         },
     },
 ];

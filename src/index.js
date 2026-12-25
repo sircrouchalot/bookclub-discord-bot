@@ -1,35 +1,30 @@
 'use strict';
 
-require('dotenv').config({ path: `./.env.${process.env.NODE_ENV}` });
+require('./util/loadEnv.js').loadEnv(['DISCORD_TOKEN', 'DB_NAME', 'DB_USER']);
 require('events').EventEmitter.defaultMaxListeners = 15;
 
 const { Client, 
-    Collection,
     Events,
     GatewayIntentBits,
-    REST,
-    Routes,
     ActionRowBuilder,
     StringSelectMenuBuilder,
     EmbedBuilder,
     ButtonBuilder, 
     ButtonStyle,
     MessageFlags,
+    PermissionFlagsBits,
 } = require('discord.js');
 
-const fs = require('node:fs');
-const path = require('node:path');
-const { Op } = require("sequelize");
+const { Op, UniqueConstraintError } = require("sequelize");
 const { findBook } = require('./services/openLibrary.js');
 const { formatMonth } = require('./services/months.js');
 const { isLocked, setLocked } = require('./services/locks.js');
 const { validateSuggestion } = require('./services/suggestionInput.js');
+const { loadCommands } = require('./util/loadCommands.js');
 const { safeReply } = require('./util/safeReply.js');
 const { MAX_EMBED_TITLE, MAX_EMBED_DESCRIPTION, MAX_SELECT_LABEL, truncate, webUrlOrNull } = require('./util/text.js');
 
 const TOKEN = process.env.DISCORD_TOKEN;
-const CLIENT_ID = process.env.CLIENT_ID;
-const GUILD_ID = process.env.GUILD_ID;
 
 const client = new Client ({
     intents: [GatewayIntentBits.Guilds],
@@ -46,82 +41,22 @@ const Books = require("./data/models/Books.js");
 const Guilds = require("./data/models/Guilds.js");
 const Botms = require("./data/models/Botms.js");
 const Votes = require("./data/models/Votes.js");
-const Channels = require("./data/models/Channels.js");
 const Ratings = require("./data/models/Ratings.js");
-require("./data/models/ChannelRef.js");
 const { pendingMigrations } = require('./data/migrator.js');
 
-// Create array for commands
-const commands = [];
+client.commands = loadCommands();
 
-// Creating a collection for commands in client
-client.commands = new Collection();
-
-// Grabbing Folders in /commands
-const foldersPath = path.join(__dirname, 'commands');
-const commandFolders = fs.readdirSync(foldersPath);
-
-const rest = new REST({ version: '10' }).setToken(TOKEN);
-
-for (const folder of commandFolders) {
-    //Grabbing Files in /commands/<folder>
-    const commandsPath = path.join(foldersPath, folder);
-    const commandFiles = fs.readdirSync(commandsPath).filter(file => file.endsWith('.js'));
-
-    for (const file of commandFiles) {
-        const filePath = path.join(commandsPath, file);
-        const command = require(filePath);
-        // Set a new item in the Collection with the key as the command name and the value as the exported module
-        if ('data' in command && 'execute' in command) {
-            commands.push(command.data.toJSON());
-            client.commands.set(command.data.name, command);
-        } else {
-            console.log(`[WARNING] The command at ${filePath} is missing a required "data" or "execute" property.`);
-        }
-    }
-};
-
-// main function
-async function main() {
-    try {
-        if (!GUILD_ID) {
-            console.log(`Registering ${commands.length} global commands...`)
-            const data = await rest.put (
-                Routes.applicationCommands(CLIENT_ID), {
-                    body: commands
-                },
-            );
-            console.log(`Successfully registered ${data.length}/${commands.length} application commands globally!`);
-        } else {
-            console.log(`Registering ${commands.length} guild commands...`)
-            const data = await rest.put(
-                Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID), {
-                    body: commands
-                },
-            );
-            console.log(`Successfully registered ${data.length}/${commands.length} application commands for development guild!`);
-            console.log(`Logged in as ${client.user.tag}!`);
-        }
-    } catch (err) {
-        console.log(err);
-    }
-};
-
-// Adds Guild to Guild table if it doesn't already exist
-async function guildCheck(guildObj) {
-
-    try {
-        await Guilds.upsert({
-            guild_id: guildObj.id,
-            guild_name: guildObj.name,
-            guild_owner: guildObj.ownerId,
-            num_members: guildObj.memberCount,
-            guild_locale: guildObj.preferredLocale
-        });
-    } catch (err) {
-        console.log(err);
-    }
-};
+// Adds or updates a server's row, along with any settings passed in
+async function saveGuild(guild, settings = {}) {
+    await Guilds.upsert({
+        guild_id: guild.id,
+        guild_name: guild.name,
+        guild_owner: guild.ownerId,
+        num_members: guild.memberCount,
+        guild_locale: guild.preferredLocale,
+        ...settings
+    });
+}
 
 // Calculates voting results
 async function getVoteResults(books) {
@@ -211,30 +146,6 @@ async function getVotingClosedMessage(date, guildId) {
     return null;
 }
 
-// Set Guild Channels
-async function setGuildChannels(guild) {
-    for (const channel of guild.channels.cache.values()) {
-        await Channels.upsert({
-            channel_id: channel.id,
-            guild_id: guild.id,
-            channel_name: channel.name,
-            channel_type: channel.type
-        })
-    }
-}
-
-// Get the ID of the Book of the Month channel, or undefined if none has been set
-async function getBotmChannelId(guild) {
-    const botmChannel = await Channels.findOne({
-        where: {
-            guild_id: guild.id,
-            botm_channel_flag: true
-        },
-        raw: true
-    })
-    return botmChannel?.channel_id;
-}
-
 // Get a member's display name. Works for people who have since left the server.
 async function getDisplayName(userId, guild) {
     // Rows from before user IDs were stored hold a username instead
@@ -313,31 +224,32 @@ onInteraction(async interaction => {
 
     if (!command) {
         console.error(`No command matching ${interaction.commandName} was found.`);
+        await safeReply(interaction, 'That command is no longer available.');
         return;
-    }
-
-    // This menu is built from the channels table, so bring that up to date first
-    if (interaction.commandName === 'setbotmchannel') {
-        await setGuildChannels(interaction.guild);
     }
 
     await command.execute(interaction);
 });
 
+const ANNOUNCE_PERMISSIONS = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks];
+
 // /SETBOTMCHANNEL - Handles choosing the channel for Book of the Month announcements
 onInteraction(async interaction => {
-    if (!interaction.isStringSelectMenu() || interaction.customId !== 'botmChannelSelect') return;
+    if (!interaction.isChannelSelectMenu() || interaction.customId !== 'botmChannelSelect') return;
 
+    const guild = interaction.guild;
     const channelId = interaction.values[0];
-    const guildId = interaction.guild.id;
+    await saveGuild(guild, { botm_channel_id: channelId });
 
-    await Channels.update({ botm_channel_flag: false }, { where: { guild_id: guildId } });
-    await Channels.update({ botm_channel_flag: true }, { where: { channel_id: channelId, guild_id: guildId } });
+    let message = `Book of the Month channel is set to: <#${channelId}>`;
 
-    await interaction.update({
-        content: `Book of the Month channel is set to: <#${channelId}>`,
-        components: []
-    });
+    // The menu shows channels the admin can see, which may include ones the bot can't use
+    const permissions = guild.members.me && guild.channels.cache.get(channelId)?.permissionsFor(guild.members.me);
+    if (permissions && !permissions.has(ANNOUNCE_PERMISSIONS)) {
+        message += `\n**I can't post there yet.** I need the View Channel, Send Messages and Embed Links permissions in that channel.`;
+    }
+
+    await interaction.update({ content: message, components: [] });
 })
 
 // /LOCK and /UNLOCK - Handles choosing the month to lock or unlock
@@ -468,23 +380,25 @@ const VOTE_STEPS = {
 onInteraction(async interaction => {
     if (!interaction.isStringSelectMenu() || interaction.customId !== 'voteMonthSelect') return;
 
+    await interaction.deferUpdate();
+
     const date = interaction.values[0].split('//')[1];
     const guildId = interaction.guild.id;
 
     const closedMessage = await getVotingClosedMessage(date, guildId);
     if (closedMessage) {
-        return await interaction.update({ content: closedMessage, components: [] });
+        return await interaction.editReply({ content: closedMessage, components: [] });
     }
 
     const books = await Books.findAll({ where: { date: date, guild_id: guildId }, raw: true });
     if (books.length === 0) {
-        return await interaction.update({
+        return await interaction.editReply({
             content: `There are no books for this month to vote for. Not sure how you got here. Please try again or try suggesting a book.`,
             components: []
         });
     }
 
-    await interaction.update({
+    await interaction.editReply({
         content: "",
         components: [buildBookSelect('voteFirstSelect', 'Please select your FIRST choice:', books)]
     });
@@ -494,6 +408,8 @@ onInteraction(async interaction => {
 onInteraction(async interaction => {
     if (!interaction.isStringSelectMenu() || !Object.hasOwn(VOTE_STEPS, interaction.customId)) return;
 
+    await interaction.deferUpdate();
+
     const step = VOTE_STEPS[interaction.customId];
     const guildId = interaction.guild.id;
     // Menus sent before this version also had a ballot ID after the book ID
@@ -501,13 +417,13 @@ onInteraction(async interaction => {
 
     const book = await Books.findOne({ where: { book_uid: bookUid, guild_id: guildId }, raw: true });
     if (!book) {
-        return await interaction.update({ content: 'That book is no longer available. Please use /vote to start again.', components: [] });
+        return await interaction.editReply({ content: 'That book is no longer available. Please use /vote to start again.', components: [] });
     }
 
     const date = book.date;
     const closedMessage = await getVotingClosedMessage(date, guildId);
     if (closedMessage) {
-        return await interaction.update({ content: closedMessage, components: [] });
+        return await interaction.editReply({ content: closedMessage, components: [] });
     }
 
     // Keep only the choices made before this step. A first choice starts a new
@@ -520,7 +436,7 @@ onInteraction(async interaction => {
 
         const chosen = Object.values(picks);
         if (chosen.includes(undefined) || chosen.includes(bookUid)) {
-            return await interaction.update({ content: 'This menu is out of date. Please use /vote to start again.', components: [] });
+            return await interaction.editReply({ content: 'This menu is out of date. Please use /vote to start again.', components: [] });
         }
     }
     picks[step.rank] = bookUid;
@@ -531,12 +447,12 @@ onInteraction(async interaction => {
     if (step.next) {
         const remaining = books.filter(other => !Object.values(picks).includes(other.book_uid));
         if (remaining.length > 0) {
-            return await interaction.update({
+            return await interaction.editReply({
                 content: "",
                 components: [buildBookSelect(step.next.customId, step.next.placeholder, remaining)]
             });
         }
-        return await interaction.update({
+        return await interaction.editReply({
             content: `There are no books left to vote for. Thank you for voting! If you vote again for ${formatMonth(date)}, you will overwrite your current picks.`,
             components: []
         });
@@ -547,7 +463,7 @@ onInteraction(async interaction => {
         return pick ? `${pick.title} by ${pick.author}` : 'a book that is no longer available';
     };
 
-    await interaction.update({
+    await interaction.editReply({
         content: `Thank you for voting! Your votes have been recorded! If you vote again for ${formatMonth(date)}, you will overwrite your current picks.
 
 Here are your picks for ${formatMonth(date)}:
@@ -562,6 +478,8 @@ Here are your picks for ${formatMonth(date)}:
 // /VOTERESULTS - Handles when a user wants to see the voting results for a specific month
 onInteraction(async interaction => {
     if (interaction.isStringSelectMenu() && (interaction.customId === 'resultsMonthSelect')) {
+        await interaction.deferUpdate();
+
         const date = interaction.values[0].split('//')[1];
         const dateString = formatMonth(date);
         let resultString = `Here are the voting results for ${dateString}:
@@ -599,7 +517,7 @@ ${results[1]} total vote(s).`
                         .setStyle(ButtonStyle.Danger)
             )
 
-        await interaction.update({
+        await interaction.editReply({
             content: `${resultString}
             
 Would you like to publish these results to everyone?`,
@@ -637,6 +555,8 @@ onInteraction(async interaction => {
     })
 })
 
+const ALREADY_PICKED = '***A book has already been picked for this month.*** Please select a different month';
+
 // Publish Results Button - Handles when an admin wants to publish results to the server
 onInteraction(async interaction => {
     if (!interaction.isButton()) return;
@@ -645,23 +565,24 @@ onInteraction(async interaction => {
     if (scope !== 'results') return;
 
     const guild = interaction.guild;
-    const respond = note => ({ content: `${interaction.message.content}\n\n${note}`, components: [] });
+    const results = interaction.message.content;
+    const respond = note => ({ content: `${results}\n\n${note}`, components: [] });
 
     if (action === 'cancel') {
         return await interaction.update(respond('***You did not publish these results.***'));
     }
     if (action !== 'publish') return;
 
-    if (await doesBotmExist(date, guild.id)) {
-        return await interaction.update(respond('***A book has already been picked for this month.*** Please select a different month'));
-    }
-
-    const channelId = await getBotmChannelId(guild);
-    if (!channelId) {
-        return await interaction.update(respond('***Error: You need to set a Book of the Month channel.*** Please use **/setbotmchannel** to do so'));
-    }
-
     await interaction.update(respond('***Publishing...***'));
+
+    if (await doesBotmExist(date, guild.id)) {
+        return await interaction.editReply(respond(ALREADY_PICKED));
+    }
+
+    const channelId = (await Guilds.findByPk(guild.id, { raw: true }))?.botm_channel_id;
+    if (!channelId) {
+        return await interaction.editReply(respond('***Error: You need to set a Book of the Month channel.*** Please use **/setbotmchannel** to do so'));
+    }
 
     const books = await Books.findAll({ where: { date: date, guild_id: guild.id }, raw: true });
     const [monthString, totalVotes, ...standings] = await getVoteResults(books);
@@ -722,6 +643,9 @@ onInteraction(async interaction => {
             });
         });
     } catch (err) {
+        if (err instanceof UniqueConstraintError) {
+            return await interaction.editReply(respond(ALREADY_PICKED));
+        }
         console.error(err);
         return await interaction.editReply(respond(`***The results were not published.*** I couldn't post in <#${channelId}>. Check that I can view the channel, send messages and embed links there, or pick another one with **/setbotmchannel**. Then try again.`));
     }
@@ -732,6 +656,8 @@ onInteraction(async interaction => {
 // /RATE - Handles the user rating a Book of the Month selection
 onInteraction(async interaction => {
     if (interaction.isStringSelectMenu() && (interaction.customId === 'rateMonthSelect')) {
+        await interaction.deferUpdate();
+
         const date_ts = interaction.values[0].split('//')[1];
         const guild = interaction.guild;
 
@@ -743,11 +669,11 @@ onInteraction(async interaction => {
         });
 
         if (!bookToRate) {
-            return await interaction.update({ content: 'There is no Book of the Month to rate for that month.', components: [] });
+            return await interaction.editReply({ content: 'There is no Book of the Month to rate for that month.', components: [] });
         }
 
         if (await isLocked('ratings', guild.id, date_ts)) {
-            return await interaction.update({ content: `Rating for ${formatMonth(date_ts)} is locked.`, components: [] });
+            return await interaction.editReply({ content: `Rating for ${formatMonth(date_ts)} is locked.`, components: [] });
         }
 
         const starSelect = [
@@ -792,13 +718,14 @@ onInteraction(async interaction => {
                     .addOptions(starSelect),
         );
 
-        await interaction.update({
+        await interaction.editReply({
             content: `Would you like to rate **${bookToRate.title} by ${bookToRate.author}**?`,
             components: [starRow]
         })
     }
 
     if (interaction.isStringSelectMenu() && (interaction.customId === 'ratingDropdown')) {
+        await interaction.deferUpdate();
 
         const [stars, bookId] = interaction.values[0].split('//');
 
@@ -811,11 +738,11 @@ onInteraction(async interaction => {
         })
 
         if (!book) {
-            return await interaction.update({ content: 'That book is no longer available to rate.', components: [] });
+            return await interaction.editReply({ content: 'That book is no longer available to rate.', components: [] });
         }
 
         if (await isLocked('ratings', interaction.guild.id, book.date)) {
-            return await interaction.update({ content: `Rating for ${formatMonth(book.date)} is locked.`, components: [] });
+            return await interaction.editReply({ content: `Rating for ${formatMonth(book.date)} is locked.`, components: [] });
         }
 
         // One rating per person: rating again replaces the earlier one
@@ -827,7 +754,7 @@ onInteraction(async interaction => {
         });
         const { average, count } = await getRatingSummary(book);
 
-        await interaction.update({
+        await interaction.editReply({
             content: `You have successfully rated ${book.title} by ${book.author} **${stars} stars**!
 Average Rating: **${average} stars!**
 **${count}** total readers have rated this book.`,
@@ -836,15 +763,12 @@ Average Rating: **${average} stars!**
     }
 })
 
-// Registers commands once connected to Client
-client.once(Events.ClientReady, main);
+client.once(Events.ClientReady, () => console.log(`Logged in as ${client.user.username}!`));
 
 client.on(Events.GuildCreate, async guild => {
     try {
         console.log(`the client joined Guild: ${guild.name}`);
-        await guildCheck(guild);
-        await setGuildChannels(guild);
-        await main();
+        await saveGuild(guild);
     } catch (err) {
         console.error(err);
     }
